@@ -656,6 +656,18 @@ class SRModel(BaseModel):
                         l_g_total += weighted_l_g_loss / self.accum_iters
                         loss_dict[label] = weighted_l_g_loss
 
+                # Auxiliary losses exposed by the generator itself (e.g. TFDAT
+                # optical flow supervision). The arch computes and weights them
+                # during its forward pass; anything it returns here is already
+                # weighted and annealed.
+                get_aux_losses = getattr(
+                    self.get_bare_model(self.net_g), "get_aux_losses", None
+                )
+                if callable(get_aux_losses):
+                    for aux_label, aux_loss in get_aux_losses(current_iter).items():
+                        l_g_total += aux_loss / self.accum_iters
+                        loss_dict[aux_label] = aux_loss
+
                 if not l_g_total.isfinite():
                     self.nan_count += 1
                     if self.nan_count > 10:
