@@ -382,6 +382,29 @@ num_features: 32
 num_blocks: 8
 use_depthwise: false
 ```
+### DIS2
+#### dis2_fast
+
+
+```yaml
+type: dis2_fast
+in_channels: 3
+out_channels: 3
+num_features: 32
+num_convs: 6
+deploy: false
+```
+#### dis2_balanced
+
+
+```yaml
+type: dis2_balanced
+in_channels: 3
+out_channels: 3
+num_features: 48
+num_convs: 8
+deploy: false
+```
 ### DITN_Real
 #### ditn_real
 
