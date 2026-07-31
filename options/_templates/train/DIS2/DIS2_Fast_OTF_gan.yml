@@ -121,6 +121,16 @@ datasets:
 # Generator model settings
 network_g:
   type: dis2_fast
+  # Capacity knobs. num_convs is the best quality-per-cost lever here: it buys
+  # receptive field (RF = 2*(num_convs+2)+1 LR pixels) as well as capacity,
+  # while num_features buys capacity only and costs more GLSL passes
+  # (ceil(num_features/4) per layer). depth_multiplier is FREE at inference --
+  # it only grows the training-time rep branch, which collapses into the same
+  # plain 3x3 conv either way -- so raise it (4 -> 6 -> 8) before paying for
+  # width or depth. Trades more VRAM and slower training for nothing at deploy.
+  num_features: 32
+  num_convs: 10
+  depth_multiplier: 4.0
 
 # Discriminator model settings
 network_d:

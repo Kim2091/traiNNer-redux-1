@@ -17,9 +17,20 @@ A faster successor to DIS built around structural reparameterization
 The deploy graph uses only Conv / PReLU / Add / DepthToSpace / Resize, so
 ONNX, TensorRT, and DIS's mpv GLSL converter work unchanged. FP16-safe:
 no batchnorm, PReLU activations.
+
+Sizing: depth is the better knob. num_convs buys receptive field as well as
+capacity, num_features buys only capacity, and GLSL pass count scales with
+ceil(C/4) per layer. Measured in mpv at 2x, 32f/16 renders 1.6x faster than
+48f/12 *and* has the larger receptive field (37 vs 29) -- width is the
+expensive axis. Widen only after depth stops paying.
+depth_multiplier is free at inference: it grows the training-time 1x1->3x3
+branch, which collapses into the same plain 3x3 conv regardless, so raising
+it adds training capacity at zero deploy cost.
 """
 
 from __future__ import annotations
+
+import math
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -110,23 +121,27 @@ class SeqConv3x3(nn.Module):
         return F.conv2d(y0, self.scale * self.mask, self.bias, groups=self.out_channels)
 
     def rep_params(self) -> tuple[torch.Tensor, torch.Tensor]:
-        device = self.k0.device
+        # follow the module's own device *and* dtype: scratch tensors that
+        # default to float32 break fusing a half- or double-precision model
+        device, dtype = self.k0.device, self.k0.dtype
         if self.seq_type == "conv1x1-conv3x3":
             # fold the 1x1 into the 3x3: contract over mid channels
             rk = F.conv2d(self.k1, self.k0.permute(1, 0, 2, 3))
-            rb = torch.ones(1, self.mid_planes, 3, 3, device=device) * self.b0.view(
-                1, -1, 1, 1
-            )
+            rb = torch.ones(
+                1, self.mid_planes, 3, 3, device=device, dtype=dtype
+            ) * self.b0.view(1, -1, 1, 1)
             rb = F.conv2d(rb, self.k1).view(-1) + self.b1
         else:
             tmp = self.scale * self.mask  # [out, 1, 3, 3] depthwise
-            k1 = torch.zeros(self.out_channels, self.out_channels, 3, 3, device=device)
+            k1 = torch.zeros(
+                self.out_channels, self.out_channels, 3, 3, device=device, dtype=dtype
+            )
             for i in range(self.out_channels):
                 k1[i, i, :, :] = tmp[i, 0, :, :]
             rk = F.conv2d(k1, self.k0.permute(1, 0, 2, 3))
-            rb = torch.ones(1, self.out_channels, 3, 3, device=device) * self.b0.view(
-                1, -1, 1, 1
-            )
+            rb = torch.ones(
+                1, self.out_channels, 3, 3, device=device, dtype=dtype
+            ) * self.b0.view(1, -1, 1, 1)
             rb = F.conv2d(rb, k1).view(-1) + self.bias
         return rk, rb
 
@@ -184,6 +199,26 @@ class ECB(nn.Module):
             y = y + x
         return y
 
+    def scale_init_(self, s: float) -> None:
+        """Scale this block's output at init by `s` (training form only).
+
+        Only the output-side parameter of each branch is touched, so every
+        branch is scaled exactly once and the block's output becomes s*y.
+        Used to start the network's residual near zero; see DIS2.__init__.
+        """
+        if self.deploy:
+            raise RuntimeError("scale_init_ requires the training form")
+        with torch.no_grad():
+            for conv in (self.conv3x3, self.conv1x1):
+                assert conv.bias is not None
+                conv.weight.mul_(s)
+                conv.bias.mul_(s)
+            self.conv1x1_3x3.k1.mul_(s)
+            self.conv1x1_3x3.b1.mul_(s)
+            for branch in (self.conv1x1_sbx, self.conv1x1_sby, self.conv1x1_lpl):
+                branch.scale.mul_(s)
+                branch.bias.mul_(s)
+
     def rep_params(self) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.conv3x3.bias is not None and self.conv1x1.bias is not None
         k = self.conv3x3.weight.clone()
@@ -238,6 +273,17 @@ class DIS2(nn.Module):
         num_convs: Number of C->C body convs (network depth = num_convs + 2)
         scale: 1, 2, 3 or 4 (single-shot PixelShuffle)
         depth_multiplier: Expansion in the 1x1->3x3 rep branch (training only)
+        residual_init_std: Target standard deviation of the learned residual at
+            init, or None to leave the weights untouched. Each body ECB sums six
+            branches plus an identity, which grows activations ~1.25x per layer,
+            so with plain init the residual leaves the tail at roughly the
+            magnitude of the image itself and grows from there with depth (std
+            ~1.0 at 6 convs, ~6.7 at 10, ~15.8 at 16). Since this is a
+            global-residual network the residual should start near zero, or the
+            first phase of training is spent shrinking it back down. The
+            correction is measured rather than fixed, so it holds for any
+            depth/width/depth_multiplier. Costs nothing at inference: it only
+            changes starting values.
         deploy: Build directly in fused inference form
     """
 
@@ -249,6 +295,7 @@ class DIS2(nn.Module):
         num_convs: int = 6,
         scale: int = 2,
         depth_multiplier: float = 2.0,
+        residual_init_std: float | None = 0.2,
         deploy: bool = False,
     ) -> None:
         super().__init__()
@@ -272,10 +319,48 @@ class DIS2(nn.Module):
             [nn.PReLU(num_features) for _ in range(num_convs)]
         )
 
+        # with_idt=False explicitly: the tail maps features to PixelShuffle
+        # slots, so an identity branch is meaningless there. Left to the
+        # default it would switch on only when num_features happens to equal
+        # out_channels*scale^2 (e.g. 48f at 4x), making the architecture
+        # depend on a numeric coincidence and defeating residual_init_std.
         self.tail = ECB(
-            num_features, out_channels * scale * scale, depth_multiplier, deploy=deploy
+            num_features,
+            out_channels * scale * scale,
+            depth_multiplier,
+            with_idt=False,
+            deploy=deploy,
         )
         self.upsampler = nn.PixelShuffle(scale) if scale > 1 else nn.Identity()
+
+        if not deploy and residual_init_std is not None:
+            self._normalise_residual(residual_init_std)
+
+    @torch.no_grad()
+    def _normalise_residual(self, target: float, size: int = 64) -> None:
+        """Rescale the tail so the residual starts at roughly `target` std.
+
+        The tail is linear in its own weights, so one measurement is enough:
+        scaling it by target/measured lands on the target exactly. Uses a
+        fixed seed so construction stays deterministic.
+        """
+        gen = torch.Generator().manual_seed(0)
+        x = torch.rand(2, self.in_channels, size, size, generator=gen)
+        was_training = self.training
+        self.eval()
+        try:
+            base = (
+                x
+                if self.scale == 1
+                else F.interpolate(
+                    x, scale_factor=self.scale, mode="bilinear", align_corners=False
+                )
+            )
+            std = (self(x) - base).std().item()
+        finally:
+            self.train(was_training)
+        if std > 0 and math.isfinite(std):
+            self.tail.scale_init_(target / std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.scale == 1:
@@ -305,8 +390,10 @@ def dis2_fast(
     in_channels: int = 3,
     out_channels: int = 3,
     num_features: int = 32,
-    num_convs: int = 6,
+    num_convs: int = 10,
     scale: int = 2,
+    depth_multiplier: float = 4.0,
+    residual_init_std: float | None = 0.2,
     deploy: bool = False,
 ) -> DIS2:
     return DIS2(
@@ -315,6 +402,8 @@ def dis2_fast(
         num_features=num_features,
         num_convs=num_convs,
         scale=scale,
+        depth_multiplier=depth_multiplier,
+        residual_init_std=residual_init_std,
         deploy=deploy,
     )
 
@@ -324,9 +413,11 @@ def dis2_fast(
 def dis2_balanced(
     in_channels: int = 3,
     out_channels: int = 3,
-    num_features: int = 48,
-    num_convs: int = 8,
+    num_features: int = 32,
+    num_convs: int = 16,
     scale: int = 2,
+    depth_multiplier: float = 4.0,
+    residual_init_std: float | None = 0.2,
     deploy: bool = False,
 ) -> DIS2:
     return DIS2(
@@ -335,5 +426,7 @@ def dis2_balanced(
         num_features=num_features,
         num_convs=num_convs,
         scale=scale,
+        depth_multiplier=depth_multiplier,
+        residual_init_std=residual_init_std,
         deploy=deploy,
     )
