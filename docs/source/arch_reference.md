@@ -414,6 +414,126 @@ depth_multiplier: 4.0
 residual_init_std: 0.2
 deploy: false
 ```
+### DIS3
+#### dis3_f32
+
+
+```yaml
+type: dis3_f32
+in_channels: 3
+out_channels: 3
+num_features: 32
+num_convs: 10
+unshuffle: false
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
+#### dis3_m
+
+
+```yaml
+type: dis3_m
+in_channels: 3
+out_channels: 3
+num_features: 24
+num_convs: 12
+unshuffle: false
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
+#### dis3_s
+
+
+```yaml
+type: dis3_s
+in_channels: 3
+out_channels: 3
+num_features: 16
+num_convs: 3
+unshuffle: false
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
+#### dis3_u24
+
+
+```yaml
+type: dis3_u24
+in_channels: 3
+out_channels: 3
+num_features: 24
+num_convs: 5
+unshuffle: true
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
+#### dis3_u32
+
+
+```yaml
+type: dis3_u32
+in_channels: 3
+out_channels: 3
+num_features: 32
+num_convs: 10
+unshuffle: true
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
+#### dis3_u48
+
+
+```yaml
+type: dis3_u48
+in_channels: 3
+out_channels: 3
+num_features: 48
+num_convs: 10
+unshuffle: true
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
+#### dis3_u64
+
+
+```yaml
+type: dis3_u64
+in_channels: 3
+out_channels: 3
+num_features: 64
+num_convs: 8
+unshuffle: true
+long_skip: true
+learned_base: false
+depth_multiplier: 4.0
+fused_train: true
+residual_init_std: 0.2
+deploy: false
+```
 ### DITN_Real
 #### ditn_real
 

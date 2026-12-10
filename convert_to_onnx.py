@@ -21,6 +21,7 @@ from torch import Tensor
 from torch.export.dynamic_shapes import Dim
 from traiNNer.archs.arch_info import REQUIRE_32_HW, REQUIRE_64_HW
 from traiNNer.archs.dis2_arch import DIS2
+from traiNNer.archs.dis3_arch import DIS3
 from traiNNer.models import build_model
 from traiNNer.models.base_model import BaseModel
 from traiNNer.utils.config import Config
@@ -710,9 +711,9 @@ def convert_pipeline(root_path: str) -> None:
     assert model.net_g is not None
     model.net_g.eval()
     bare_g = model.get_bare_model(model.net_g)
-    # SRModel already fuses DIS2 when not training; this covers a model built
-    # some other way. Other reparameterized archs export their eval forward.
-    if isinstance(bare_g, DIS2):
+    # SRModel already fuses DIS2/DIS3 when not training; this covers a model
+    # built some other way. Other reparameterized archs export their eval forward.
+    if isinstance(bare_g, DIS2 | DIS3):
         bare_g.switch_to_deploy()
     logger = get_root_logger()
 

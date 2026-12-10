@@ -17,6 +17,7 @@ from torch import nn
 from torch.nn.parallel import DataParallel
 from traiNNer.archs.conv3xc import Conv3XC
 from traiNNer.archs.dis2_arch import DIS2, ECB, dis2_fast
+from traiNNer.archs.dis3_arch import DIS3, dis3_u24
 from traiNNer.archs.tfdatv2_arch import tfdatv2
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
@@ -101,6 +102,25 @@ def test_dis2_training_checkpoint_loads_and_fuses_for_inference(
     model = _test_model({"type": "dis2_fast", "num_features": 16, "num_convs": 2}, ckpt)
     assert isinstance(model.net_g, DIS2)
     assert model.net_g.head.deploy
+
+
+def test_dis3_training_checkpoint_loads_and_fuses_for_inference(
+    tmp_path: Path,
+) -> None:
+    # Same path for DIS3, whose unshuffle stem folds into a stride-2 conv
+    torch.manual_seed(0)
+    train_net = dis3_u24(num_features=8, num_convs=2, scale=2, learned_base=True)
+    train_net.eval()
+    ckpt = _save(train_net, tmp_path / "train.pth")
+    opts = {"num_features": 8, "num_convs": 2, "scale": 2, "learned_base": True}
+    model = _test_model({"type": "dis3_u24", **opts}, ckpt)
+    net = model.net_g
+    assert isinstance(net, DIS3)
+    assert net.head.deploy
+    assert net.head.rep_conv.stride == (2, 2)
+    x = torch.rand(1, 3, 15, 16)
+    with torch.no_grad():
+        torch.testing.assert_close(net(x), train_net(x), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("strict", [True, False])

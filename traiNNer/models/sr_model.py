@@ -26,6 +26,7 @@ from traiNNer.archs.arch_info import (
     ARCHS_WITHOUT_FP16,
 )
 from traiNNer.archs.dis2_arch import DIS2
+from traiNNer.archs.dis3_arch import DIS3
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
 from traiNNer.losses import build_loss
@@ -155,10 +156,10 @@ class SRModel(BaseModel):
                 self.opt.path.param_key_g,
             )
 
-        # DIS2's eval forward re-fuses every block on each call, so fuse once for
-        # inference. Other reparameterized archs (SPANF3) already run fused
-        # convs in eval and are left as they were.
-        if not self.is_train and isinstance(self.net_g, DIS2):
+        # DIS2's and DIS3's eval forward re-fuses every block on each call, so
+        # fuse once for inference. Other reparameterized archs (SPANF3) already
+        # run fused convs in eval and are left as they were.
+        if not self.is_train and isinstance(self.net_g, DIS2 | DIS3):
             self.net_g.switch_to_deploy()
 
         self.net_g = self.model_to_device(self.net_g, compile=self.opt.use_compile)
@@ -1685,7 +1686,7 @@ class SRModel(BaseModel):
         return net
 
     def _inference_cache(self, net: nn.Module) -> AbstractContextManager[Any]:
-        """The arch's ``cache_rep_params`` context (DIS2) for a stretch in which the
+        """The arch's ``cache_rep_params`` context (DIS2, DIS3) for a stretch in which the
         weights don't change: one test() call (every tile reuses the fused kernels)
         or a whole validation pass (every image does).
         Compiled models are left alone, since the cache is Python-side state."""

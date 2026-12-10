@@ -873,6 +873,18 @@ OFFICIAL_SETTINGS_FROMSCRATCH: dict[str, dict[str, Any]] = {
         "batch_size_per_gpu": 16,
         "accum_iter": "1  # paper: 4",
     },
+    # DIS3's 1x presets: the 1x template (PSNR loss, cosine schedule) needs
+    # t_max/eta_min; otherwise the "" defaults.
+    "dis3_u24": {
+        "total_iter": 500000,
+        "warmup_iter": -1,
+        "lr": "!!float 2e-4",
+        "lq_size": 64,
+        "batch_size_per_gpu": 8,
+        "accum_iter": "1",
+        "t_max": 500000,
+        "eta_min": "!!float 1e-7",
+    },
     "": {
         "milestones": [250000, 400000, 450000, 475000],
         "total_iter": 500000,
@@ -1194,6 +1206,16 @@ OFFICIAL_SETTINGS_FINETUNE: dict[str, dict[str, Any]] = {
         "batch_size_per_gpu": "8",
         "accum_iter": 1,
     },
+    "dis3_u24": {
+        "total_iter": 250000,
+        "warmup_iter": -1,
+        "lr": "!!float 1e-4",
+        "lq_size": 64,
+        "batch_size_per_gpu": 8,
+        "accum_iter": "1",
+        "t_max": 250000,
+        "eta_min": "!!float 5e-8",
+    },
     "": {
         "milestones": [125000, 200000, 225000, 237500],
         "total_iter": 250000,
@@ -1215,6 +1237,9 @@ def initialize_official_settings(settings: dict[str, dict[str, Any]]) -> None:
     settings["dat_light"] = settings["dat"]
 
     settings["drct_xl"] = settings["drct_l"]
+
+    for name in ("dis3_u32", "dis3_u48", "dis3_u64", "dis3_f32"):
+        settings[name] = settings["dis3_u24"]
 
     settings["esrgan_lite"] = settings["esrgan"]
 
@@ -1479,6 +1504,99 @@ ALL_ARCHS: list[ArchInfo] = [
             "num_features": "32  # width c; glsl pass count scales with ceil(c/4) per layer.",
             "num_convs": "10  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.",
             "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+        },
+    },
+    {
+        "names": ["DIS3_U24"],
+        "folder_name_override": "DIS3",
+        "scales": [1],
+        "extras": {
+            "num_features": "24  # width c, at half resolution: each layer costs a quarter of a full-res one.",
+            "num_convs": "5  # body depth at half resolution (reach about 2*(num_convs+2) px each side).",
+            "unshuffle": "true  # pixel-unshuffle stem: head, body and tail run at half resolution.",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+        },
+    },
+    {
+        "names": ["DIS3_U32"],
+        "folder_name_override": "DIS3",
+        "scales": [1],
+        "extras": {
+            "num_features": "32  # width c, at half resolution: each layer costs a quarter of a full-res one.",
+            "num_convs": "10  # body depth at half resolution (reach about 2*(num_convs+2) px each side).",
+            "unshuffle": "true  # pixel-unshuffle stem: head, body and tail run at half resolution.",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+        },
+    },
+    {
+        "names": ["DIS3_U48"],
+        "folder_name_override": "DIS3",
+        "scales": [1],
+        "extras": {
+            "num_features": "48  # width c, at half resolution: each layer costs a quarter of a full-res one.",
+            "num_convs": "10  # body depth at half resolution (reach about 2*(num_convs+2) px each side).",
+            "unshuffle": "true  # pixel-unshuffle stem: head, body and tail run at half resolution.",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+        },
+    },
+    {
+        "names": ["DIS3_U64"],
+        "folder_name_override": "DIS3",
+        "scales": [1],
+        "extras": {
+            "num_features": "64  # width c, at half resolution: each layer costs a quarter of a full-res one.",
+            "num_convs": "8  # body depth at half resolution (reach about 2*(num_convs+2) px each side).",
+            "unshuffle": "true  # pixel-unshuffle stem: head, body and tail run at half resolution.",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+        },
+    },
+    {
+        "names": ["DIS3_F32"],
+        "folder_name_override": "DIS3",
+        "scales": [1],
+        "extras": {
+            "num_features": "32  # width c; glsl pass count scales with ceil(c/4) per layer.",
+            "num_convs": "10  # body depth (reach num_convs+2 px each side); best quality-per-cost knob.",
+            "unshuffle": "false  # true runs head, body and tail at half resolution (pixel-unshuffle stem).",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+        },
+    },
+    {
+        "names": ["DIS3_S"],
+        "folder_name_override": "DIS3",
+        "scales": [1, 2, 3, 4],
+        "extras": {
+            "num_features": "16  # width c; glsl pass count scales with ceil(c/4) per layer.",
+            "num_convs": "3  # body depth (reach num_convs+2 px each side); best quality-per-cost knob.",
+            "unshuffle": "false  # true runs head, body and tail at half resolution (pixel-unshuffle stem).",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+            "learned_base": "false  # scale > 1: learned linear base initialised to bilinear, instead of fixed bilinear.",
+        },
+    },
+    {
+        "names": ["DIS3_M"],
+        "folder_name_override": "DIS3",
+        "scales": [1, 2, 3, 4],
+        "extras": {
+            "num_features": "24  # width c; glsl pass count scales with ceil(c/4) per layer.",
+            "num_convs": "12  # body depth (reach num_convs+2 px each side); best quality-per-cost knob.",
+            "unshuffle": "false  # true runs head, body and tail at half resolution (pixel-unshuffle stem).",
+            "long_skip": "true  # add the head output after the last body activation; free at inference.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+            "fused_train": "true  # train each rep block as one conv with its fused kernel: same result, faster step.",
+            "learned_base": "false  # scale > 1: learned linear base initialised to bilinear, instead of fixed bilinear.",
         },
     },
     {
