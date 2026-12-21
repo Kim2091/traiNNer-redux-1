@@ -1,0 +1,1330 @@
+"""TFDATv3: recurrent temporal FDAT with its own optical flow for degraded video.
+
+A light propagation cell runs along time in both directions with one set of
+weights, and the heavy FDAT trunk runs once per output frame::
+
+    h[t] = cell(s[t], warp(h[t-1]))                     past chain, causal
+    b[t] = cell(s[t], warp(b[t+1]))                     future chain, same weights
+    y[t] = trunk(fuse(s[t]; warp(h[t-1]), warp(b[t+1])))
+
+``s`` are per-frame features. Both chains use the same state format, so one
+network covers a centred window (TFDATv2's contract), a whole clip, and a stream
+that carries ``h`` and reads a few frames ahead.
+
+Everything here is meant to survive a blanket FP32 -> BF16/FP16 conversion of the
+exported graph: absolute coordinates are integers, and flow is always kept as an
+integer part plus a small remainder (see ``Flow``). The exported ops are plain
+Conv, MatMul, Gather, Slice, Pad, Resize, Softmax and the like, with no GridSample,
+deformable convolution, control flow or custom kernels.
+
+FDAT blocks: https://github.com/stinkybread/fdat/blob/main/fdat.py
+The null key and the alignment cues as attention bias follow RDUAL:
+https://github.com/Rift73/RDUAL
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import torch
+import torch.nn.functional as F  # noqa: N812
+from spandrel.__helpers.model_descriptor import StateDict
+from spandrel.util.timm import DropPath
+from torch import Tensor, nn
+from torch.nn.init import trunc_normal_
+from torch.utils.checkpoint import checkpoint
+
+from traiNNer.archs.arch_util import SampleMods3, UniUpsampleV3
+from traiNNer.utils.registry import ARCH_REGISTRY
+
+FLOW_STRIDE = 4  # LRFlow's finest level, in LR pixels
+N_CUES = 4
+
+
+# --- sampling -----------------------------------------------------------------
+
+
+class Flow(NamedTuple):
+    """Backward flow in pixels, as ``base + res``.
+
+    ``base`` holds whole pixels (exact in BF16 up to 256, and at any multiple of a
+    power of two above) and ``res`` the small remainder. Their sum would lose its
+    sub-pixel part in BF16 (steps of 1/8 px at 16 px of motion), so it is only
+    formed for losses.
+    """
+
+    base: Tensor
+    res: Tensor
+
+    def total(self) -> Tensor:
+        return self.base + self.res
+
+
+def _split(base: Tensor, res: Tensor) -> Flow:
+    """Move whole pixels from ``res`` to ``base``, leaving ``res`` in [-0.5, 0.5]."""
+    whole = torch.floor(res + 0.5).detach()
+    return Flow(base + whole, res - whole)
+
+
+def _lookup(x: Tensor, ix: Tensor, iy: Tensor) -> Tensor:
+    """``x`` (B, C, H, W) at whole pixels ``ix``, ``iy`` (B, K, H, W), int64, clamped
+    to the frame. Returns (B*H*W, K, C). One Gather with one index per point (not
+    per channel)."""
+    b, c, h, w = x.shape
+    k = ix.shape[1]
+    zero = torch.zeros(1, dtype=torch.long, device=x.device)
+    # Min/Max rather than Clip: TensorRT has no int64 Clip
+    ix = torch.minimum(
+        torch.maximum(ix, zero),
+        torch.full((1,), w - 1, dtype=torch.long, device=x.device),
+    )
+    iy = torch.minimum(
+        torch.maximum(iy, zero),
+        torch.full((1,), h - 1, dtype=torch.long, device=x.device),
+    )
+    batch = torch.arange(b, device=x.device).view(b, 1, 1, 1) * (h * w)
+    index = (iy * w + ix + batch).permute(0, 2, 3, 1).reshape(-1)
+    return x.permute(0, 2, 3, 1).reshape(-1, c).index_select(0, index).view(-1, k, c)
+
+
+def _pixel_grid(x: Tensor) -> tuple[Tensor, Tensor]:
+    """Integer x and y of every pixel, broadcastable to (B, K, H, W)."""
+    h, w = x.shape[-2:]
+    return (
+        torch.arange(w, device=x.device).view(1, 1, 1, w),
+        torch.arange(h, device=x.device).view(1, 1, h, 1),
+    )
+
+
+def warp(x: Tensor, flow: Flow) -> Tensor:
+    """Bilinear backward warp of ``x`` (B, C, H, W), replicating the border."""
+    b, c, h, w = x.shape
+    xx, yy = _pixel_grid(x)
+    low = torch.floor(flow.res)
+    dx, dy = (flow.res - low).chunk(2, dim=1)
+    bx, by = (flow.base.long() + low.long()).chunk(2, dim=1)
+    x0, y0 = xx + bx, yy + by
+    points = _lookup(
+        x,
+        torch.cat([x0, x0 + 1, x0, x0 + 1], dim=1),
+        torch.cat([y0, y0, y0 + 1, y0 + 1], dim=1),
+    )
+    weights = torch.cat(
+        [(1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy], dim=1
+    )
+    weights = weights.permute(0, 2, 3, 1).reshape(-1, 4, 1).to(x.dtype)
+    return (points * weights).sum(dim=1).view(b, h, w, c).permute(0, 3, 1, 2)
+
+
+def _shifts(x: Tensor, radius: int) -> list[Tensor]:
+    """``x`` shifted by every offset within ``radius``, row by row, border replicated."""
+    h, w = x.shape[-2:]
+    p = F.pad(x, (radius,) * 4, mode="replicate")
+    n = 2 * radius + 1
+    return [p[:, :, dy : dy + h, dx : dx + w] for dy in range(n) for dx in range(n)]
+
+
+def _up_nearest(x: Tensor, scale: int) -> Tensor:
+    return F.interpolate(x, scale_factor=float(scale), mode="nearest")
+
+
+# Written out because PyTorch's ONNX exporter fixes height and width to the traced
+# size in pixel_unshuffle and unflatten.
+
+
+def _unshuffle(x: Tensor, r: int) -> Tensor:
+    if r == 1:
+        return x
+    b, c, h, w = x.shape
+    x = x.reshape(b, c, h // r, r, w // r, r).permute(0, 1, 3, 5, 2, 4)
+    return x.reshape(b, c * r * r, h // r, w // r)
+
+
+def _merge_time(x: Tensor) -> Tensor:
+    """(B, T, C, H, W) -> (B*T, C, H, W)."""
+    c, h, w = x.shape[2:]
+    return x.reshape(-1, c, h, w)
+
+
+def _split_time(x: Tensor, b: int) -> Tensor:
+    """(B*T, C, H, W) -> (B, T, C, H, W)."""
+    c, h, w = x.shape[1:]
+    return x.reshape(b, -1, c, h, w)
+
+
+# --- optical flow -------------------------------------------------------------
+
+
+class _ResConv(nn.Module):
+    def __init__(self, ch: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(ch, ch, 3, 1, 1)
+        self.conv2 = nn.Conv2d(ch, ch, 3, 1, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        y = self.conv1(F.leaky_relu(x, 0.2))
+        return x + self.conv2(F.leaky_relu(y, 0.2))
+
+
+class FlowOutput(NamedTuple):
+    flow: Flow  # LR resolution, LR pixels
+    cues: Tensor  # (B, N_CUES, H/4, W/4), see LRFlow
+    reliability: Tensor  # (B, 2, H/4, W/4): log error in LR pixels, occlusion logit
+    levels: list[tuple[Tensor, int]]  # every refinement's flow (level pixels, stride)
+
+
+class _MatchLevel(nn.Module):
+    """One pyramid level: measure the match, then correct it.
+
+    Compares the target pixel with every source pixel within ``radius`` of where
+    the current flow points (cosine similarity, looked up per pixel, so a motion
+    edge doesn't mix two motions). The match is the similarity-weighted mean offset;
+    a learned gate chooses per pixel between it and the flow handed down from the
+    coarser level, which is what flat areas need, and a small correction is added.
+    """
+
+    def __init__(
+        self, ctx_ch: int, hidden: int, coarse_hidden: int, radius: int, n_res: int
+    ) -> None:
+        super().__init__()
+        self.radius = radius
+        axis = torch.arange(-radius, radius + 1)
+        oy, ox = torch.meshgrid(axis, axis, indexing="ij")
+        k = ox.numel()
+        self.register_buffer("ox", ox.reshape(1, k, 1, 1), persistent=False)
+        self.register_buffer("oy", oy.reshape(1, k, 1, 1), persistent=False)
+        self.register_buffer(
+            "offsets",
+            torch.stack([ox.flatten(), oy.flatten()]).view(2, k, 1, 1).float(),
+            persistent=False,
+        )
+        self.ox: Tensor
+        self.oy: Tensor
+        self.offsets: Tensor
+        self.log_temp = nn.Parameter(torch.tensor(math.log(20.0)))
+        self.body = nn.Sequential(
+            nn.Conv2d(k + ctx_ch + 5 + coarse_hidden, hidden, 3, 1, 1),
+            *[_ResConv(hidden) for _ in range(n_res)],
+            nn.LeakyReLU(0.2),
+        )
+        self.head = nn.Conv2d(hidden, 3, 3, 1, 1)  # gate, correction x and y
+
+    def forward(
+        self,
+        source: Tensor,
+        target: Tensor,
+        ctx: Tensor,
+        flow: Flow,
+        coarse: Tensor | None,
+    ) -> tuple[Flow, Tensor, Tensor]:
+        b, c, h, w = target.shape
+        xx, yy = _pixel_grid(target)
+        bx, by = flow.base.long().chunk(2, dim=1)
+        near = _lookup(source, xx + bx + self.ox, yy + by + self.oy)  # (N, K, C)
+        corr = near @ target.permute(0, 2, 3, 1).reshape(-1, c, 1)
+        corr = corr.view(b, h, w, -1).permute(0, 3, 1, 2)
+
+        p = F.softmax(corr * self.log_temp.exp(), dim=1)
+        match = F.conv2d(p, self.offsets.to(p.dtype))
+        quality = (p * corr).sum(dim=1, keepdim=True)
+
+        parts = [corr, ctx, match / self.radius, flow.res, quality]
+        if coarse is not None:
+            parts.append(coarse)
+        hidden = self.body(torch.cat(parts, dim=1))
+        head = self.head(hidden)
+        gate = torch.sigmoid(head[:, :1])
+        res = gate * match + (1 - gate) * flow.res + head[:, 1:]
+        return _split(flow.base, res), hidden, quality
+
+
+class LRFlow(nn.Module):
+    """Optical flow made to be read off degraded frames.
+
+    Trained by distillation: a large flow network sees the clean frames, this one
+    only their degraded versions (``scripts/training/train_lrflow.py``). What the
+    design does for that:
+
+    - Matching on learned, L2-normalised features, so brightness and contrast
+      changes cancel, and noise or block edges can be trained out of the features.
+      Coarse features are added into the finer ones: a small noisy patch is
+      ambiguous without its surroundings.
+    - Explicit matching over +-64 px at 1/16, +-24 px at 1/8 and +-8 px at 1/4, with
+      no all-pairs volume, so memory grows with the frame's area and not its square.
+    - Its own reliability estimate. Comparing the warped frame with the target says
+      little when both carry different noise, so error and occlusion are predicted,
+      supervised by the teacher's error and its forward-backward check.
+
+    ``cues``: match similarity (-1..1), predicted log error (scaled to about -1..1),
+    occlusion probability, out-of-frame flag.
+    """
+
+    def __init__(
+        self,
+        in_ch: int = 3,
+        channels: Sequence[int] = (32, 48, 72, 96),
+        match_channels: Sequence[int] = (32, 48, 64),
+        radii: Sequence[int] = (2, 3, 4),
+        iters: Sequence[int] = (1, 1, 2),
+    ) -> None:
+        """``match_channels``, ``radii`` and ``iters`` are for strides 4, 8 and 16."""
+        super().__init__()
+        c2, c4, c8, c16 = channels
+        self.iters = tuple(iters)
+        self.stem = nn.Sequential(nn.Conv2d(in_ch, c2, 3, 2, 1), _ResConv(c2))
+        self.down = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LeakyReLU(0.2),
+                    nn.Conv2d(a, b, 3, 2, 1),
+                    *[_ResConv(b) for _ in range(n)],
+                )
+                for a, b, n in ((c2, c4, 2), (c4, c8, 2), (c8, c16, 3))
+            ]
+        )
+        self.lateral = nn.ModuleList([nn.Conv2d(c8, c4, 1), nn.Conv2d(c16, c8, 1)])
+        self.smooth = nn.ModuleList([_ResConv(c4), _ResConv(c8)])
+        dims = (c4, c8, c16)
+        self.to_match = nn.ModuleList(
+            [nn.Conv2d(d, m, 1) for d, m in zip(dims, match_channels, strict=True)]
+        )
+        self.levels = nn.ModuleList(
+            [
+                _MatchLevel(c4, c4, c8, radii[0], 1),
+                _MatchLevel(c8, c8, c16, radii[1], 1),
+                _MatchLevel(c16, c16, 0, radii[2], 2),
+            ]
+        )
+        self.up_mask = nn.Conv2d(c4, 9 * FLOW_STRIDE**2, 3, 1, 1)
+        self.reliability = nn.Conv2d(c4, 2, 3, 1, 1)  # log error, occlusion logit
+        self.init_weights()
+
+    def init_weights(self) -> None:
+        """He init: with a small-std init the coarse features vanish and the flow
+        hardly learns."""
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+        for m in self.modules():
+            if isinstance(m, _ResConv):
+                with torch.no_grad():
+                    m.conv2.weight.mul_(0.1)
+            elif isinstance(m, _MatchLevel):
+                nn.init.zeros_(m.head.weight)
+        for head in (self.up_mask, self.reliability):
+            nn.init.zeros_(head.weight)
+
+    def encode(self, frames: Tensor) -> list[Tensor]:
+        """Features of RGB frames in 0..1 whose sides are multiples of 16: match
+        features at strides 4, 8, 16, then context features at the same strides."""
+        x = self.stem(frames - 0.5)
+        f4 = self.down[0](x)
+        f8 = self.down[1](f4)
+        f16 = self.down[2](f8)
+        f8 = self.smooth[1](f8 + _up_nearest(self.lateral[1](f16), 2))
+        f4 = self.smooth[0](f4 + _up_nearest(self.lateral[0](f8), 2))
+        ctx = [f4, f8, f16]
+        match = []
+        for f, proj in zip(ctx, self.to_match, strict=True):
+            m = proj(f)
+            m = m * m.shape[1] ** -0.5  # keeps the sum of squares small in FP16
+            match.append(m / (m.square().sum(dim=1, keepdim=True) + 1e-6).sqrt())
+        return [*match, *ctx]
+
+    def _upsample(self, flow: Flow, logits: Tensor) -> Flow:
+        """Convex x4 upsampling: every LR pixel mixes the 9 nearest coarse vectors,
+        as differences to the centre's whole pixels."""
+        b, _, h, w = logits.shape
+        s2 = FLOW_STRIDE**2
+        weight = F.softmax(logits.view(b, 9, s2 * h, w), dim=1).view(b, 9 * s2, h, w)
+        out: Tensor | None = None
+        near = zip(_shifts(flow.base, 1), _shifts(flow.res, 1), strict=True)
+        for i, (base, res) in enumerate(near):
+            wi = weight[:, i * s2 : (i + 1) * s2]
+            vec = (base - flow.base) + res
+            term = torch.cat([wi * vec[:, :1], wi * vec[:, 1:]], dim=1)
+            out = term if out is None else out + term
+        assert out is not None
+        return Flow(
+            _up_nearest(flow.base * FLOW_STRIDE, FLOW_STRIDE),
+            F.pixel_shuffle(out * FLOW_STRIDE, FLOW_STRIDE),
+        )
+
+    def estimate(
+        self, source: Sequence[Tensor], target: Sequence[Tensor]
+    ) -> FlowOutput:
+        """Flow that warps the source frame onto the target, from ``encode``'s output."""
+        coarse: Tensor | None = None
+        zero = torch.zeros_like(target[2][:, :2])
+        flow = Flow(zero, zero)
+        quality = zero[:, :1]
+        found: list[tuple[Tensor, int]] = []
+        for level in (2, 1, 0):
+            if coarse is not None:
+                coarse = _up_nearest(coarse, 2)
+                flow = _split(
+                    _up_nearest(flow.base * 2, 2), _up_nearest(flow.res * 2, 2)
+                )
+            hidden = coarse
+            for _ in range(self.iters[level]):
+                flow, hidden, quality = self.levels[level](
+                    source[level], target[level], target[3 + level], flow, coarse
+                )
+                if self.training:
+                    found.append((flow.total(), FLOW_STRIDE << level))
+            coarse = hidden
+        assert coarse is not None
+        reliability = self.reliability(coarse)
+        log_err, occ = reliability.chunk(2, dim=1)
+        xx, yy = _pixel_grid(coarse)
+        h, w = coarse.shape[-2:]
+        px, py = flow.base.long().chunk(2, dim=1)
+        px, py = xx + px, yy + py
+        outside = (px < 0) | (px > w - 1) | (py < 0) | (py > h - 1)
+        cues = torch.cat(
+            [
+                quality,
+                torch.tanh(log_err * 0.25),
+                torch.sigmoid(occ),
+                outside.to(quality.dtype),
+            ],
+            dim=1,
+        )
+        return FlowOutput(
+            self._upsample(flow, self.up_mask(coarse)), cues, reliability, found
+        )
+
+    def forward(self, source: Tensor, target: Tensor) -> FlowOutput:
+        return self.estimate(self.encode(source), self.encode(target))
+
+
+def flow_smoothness(flow: Tensor, img: Tensor, edge_lambda: float = 10.0) -> Tensor:
+    """Edge-aware first-order smoothness of a flow. Training only."""
+
+    def grads(t: Tensor) -> tuple[Tensor, Tensor]:
+        return (
+            (t[:, :, :, 1:] - t[:, :, :, :-1]).abs().mean(1, keepdim=True),
+            (t[:, :, 1:, :] - t[:, :, :-1, :]).abs().mean(1, keepdim=True),
+        )
+
+    fx, fy = grads(flow)
+    ix, iy = grads(img)
+    return (fx * torch.exp(-edge_lambda * ix)).mean() + (
+        fy * torch.exp(-edge_lambda * iy)
+    ).mean()
+
+
+# --- FDAT blocks (state-dict compatible with TFDATv2 and FDAT) ------------------
+
+
+class FastSpatialWindowAttention(nn.Module):
+    """Window attention, optionally shifted by half a window with a plain roll."""
+
+    def __init__(
+        self,
+        dim: int,
+        window_size: int = 8,
+        num_heads: int = 4,
+        qkv_bias: bool = False,
+        shift: bool = False,
+    ) -> None:
+        super().__init__()
+        self.ws, self.nh = window_size, num_heads
+        self.shift = window_size // 2 if shift else 0
+        self.scale = (dim // num_heads) ** -0.5
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.proj = nn.Linear(dim, dim)
+        self.bias = nn.Parameter(torch.zeros(num_heads, window_size**2, window_size**2))
+        trunc_normal_(self.bias, std=0.02)
+
+    def forward(self, x: Tensor, h: int, w: int) -> Tensor:
+        b, _, c = x.shape
+        ws, nh = self.ws, self.nh
+        x = x.view(b, h, w, c)
+        if self.shift:
+            x = torch.roll(x, shifts=(-self.shift, -self.shift), dims=(1, 2))
+        rows, cols = h // ws, w // ws
+        x = x.view(b, rows, ws, cols, ws, c).permute(0, 1, 3, 2, 4, 5)
+        x = x.contiguous().view(-1, ws * ws, c)
+        qkv = self.qkv(x).view(-1, ws * ws, 3, nh, c // nh).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        attn = F.softmax((q * self.scale) @ k.transpose(-2, -1) + self.bias, dim=-1)
+        x = self.proj((attn @ v).transpose(1, 2).reshape(-1, ws * ws, c))
+        x = x.view(b, rows, cols, ws, ws, c).permute(0, 1, 3, 2, 4, 5)
+        x = x.contiguous().view(b, h, w, c)
+        if self.shift:
+            x = torch.roll(x, shifts=(self.shift, self.shift), dims=(1, 2))
+        return x.reshape(b, h * w, c)
+
+
+class FastChannelAttention(nn.Module):
+    def __init__(self, dim: int, num_heads: int = 4, qkv_bias: bool = False) -> None:
+        super().__init__()
+        self.nh = num_heads
+        self.temp = nn.Parameter(torch.ones(num_heads, 1, 1))
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x: Tensor, h: int, w: int) -> Tensor:
+        b, n, c = x.shape
+        qkv = self.qkv(x).view(b, n, 3, self.nh, c // self.nh).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        # normalize() ignores this factor; it keeps the sum of squares in FP16 range
+        inv_n = n**-0.5
+        q = F.normalize(q.transpose(-2, -1) * inv_n, dim=-1, eps=1e-4)
+        k = F.normalize(k.transpose(-2, -1) * inv_n, dim=-1, eps=1e-4)
+        attn = F.softmax((q @ k.transpose(-2, -1)) * self.temp, dim=-1)
+        x = (attn @ v.transpose(-2, -1)).permute(0, 3, 1, 2).reshape(b, n, c)
+        return self.proj(x)
+
+
+class SimplifiedAIM(nn.Module):
+    def __init__(self, dim: int, reduction_ratio: int = 8) -> None:
+        super().__init__()
+        self.sg = nn.Sequential(nn.Conv2d(dim, 1, 1, bias=False), nn.Sigmoid())
+        self.cg = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(dim, dim // reduction_ratio, 1, bias=False),
+            nn.GELU(),
+            nn.Conv2d(dim // reduction_ratio, dim, 1, bias=False),
+            nn.Sigmoid(),
+        )
+
+    def forward(
+        self, attn: Tensor, conv: Tensor, spatial: bool, h: int, w: int
+    ) -> Tensor:
+        b, n, c = attn.shape
+        if spatial:
+            gate = self.cg(conv.transpose(1, 2).view(b, c, h, w))
+            return attn * gate.view(b, c, 1).transpose(1, 2) + conv
+        gate = self.sg(attn.transpose(1, 2).view(b, c, h, w))
+        return attn + conv * gate.view(b, 1, n).transpose(1, 2)
+
+
+class SimplifiedFFN(nn.Module):
+    def __init__(self, dim: int, expansion_ratio: float = 2.0) -> None:
+        super().__init__()
+        hidden = int(dim * expansion_ratio)
+        self.fc1 = nn.Linear(dim, hidden, False)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(hidden, dim, False)
+        self.smix = nn.Conv2d(hidden, hidden, 3, 1, 1, groups=hidden, bias=False)
+
+    def forward(self, x: Tensor, h: int, w: int) -> Tensor:
+        b, n, _ = x.shape
+        x = self.act(self.fc1(x))
+        c = x.shape[-1]
+        x = self.smix(x.transpose(1, 2).view(b, c, h, w)).view(b, c, n)
+        return self.fc2(x.transpose(1, 2))
+
+
+class SimplifiedDATBlock(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        window_size: int,
+        ffn_ratio: float,
+        aim_ratio: int,
+        block_type: str,
+        drop_path: float,
+        shift: bool,
+    ) -> None:
+        super().__init__()
+        self.spatial = block_type == "spatial"
+        self.n1, self.n2 = nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.attn = (
+            FastSpatialWindowAttention(dim, window_size, num_heads, shift=shift)
+            if self.spatial
+            else FastChannelAttention(dim, num_heads)
+        )
+        self.conv = nn.Sequential(
+            nn.Conv2d(dim, dim, 3, 1, 1, groups=dim, bias=False), nn.GELU()
+        )
+        self.inter = SimplifiedAIM(dim, aim_ratio)
+        self.dp = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+        self.ffn = SimplifiedFFN(dim, ffn_ratio)
+
+    def forward(self, x: Tensor, h: int, w: int) -> Tensor:
+        b, n, c = x.shape
+        y = self.n1(x)
+        conv = self.conv(y.transpose(1, 2).view(b, c, h, w)).view(b, c, n)
+        y = self.inter(self.attn(y, h, w), conv.transpose(1, 2), self.spatial, h, w)
+        x = x + self.dp(y)
+        return x + self.dp(self.ffn(self.n2(x), h, w))
+
+
+class SimplifiedResidualGroup(nn.Module):
+    """FDAT blocks with alternating plain and shifted windows, then a conv."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        window_size: int,
+        ffn_ratio: float,
+        aim_ratio: int,
+        pattern: Sequence[str],
+        drop_path: Sequence[float],
+    ) -> None:
+        super().__init__()
+        blocks = []
+        n_spatial = 0
+        for i, dp in enumerate(drop_path):
+            kind = pattern[i % len(pattern)]
+            shift = kind == "spatial" and n_spatial % 2 == 1
+            n_spatial += kind == "spatial"
+            blocks.append(
+                SimplifiedDATBlock(
+                    dim, num_heads, window_size, ffn_ratio, aim_ratio, kind, dp, shift
+                )
+            )
+        self.blocks = nn.ModuleList(blocks)
+        self.conv = nn.Conv2d(dim, dim, 3, 1, 1, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        b, c, h, w = x.shape
+        y = x.view(b, c, h * w).transpose(1, 2).contiguous()
+        for block in self.blocks:
+            y = block(y, h, w)
+        return self.conv(y.transpose(1, 2).view(b, c, h, w)) + x
+
+
+# --- temporal parts -------------------------------------------------------------
+
+
+class ChannelNorm(nn.LayerNorm):
+    """LayerNorm over the channels of (B, C, H, W)."""
+
+    def forward(self, input: Tensor) -> Tensor:
+        return super().forward(input.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+class Donor(NamedTuple):
+    """A neighbour's carried state, aligned to the reading frame."""
+
+    tokens: Tensor  # (B, state tokens, h, w)
+    cues: Tensor  # (B, N_CUES, h, w)
+    valid: Tensor  # (B, 1, 1, 1): 1, or 0 for "no state"
+
+
+class DonorFusion(nn.Module):
+    """Lets every position pick from the states of its neighbour frames.
+
+    A query attends to the (2r+1)^2 positions around it in every donor. All donors
+    and a null key with value zero share one softmax: a position no donor explains
+    gives its weight to the null key and keeps its own features. LRFlow's cues shift
+    each donor's scores. Donors share all weights and carry no "past" or "future"
+    label, so reversing time changes nothing.
+    """
+
+    def __init__(
+        self, dim: int, donor_dim: int, num_heads: int, radius: int = 1
+    ) -> None:
+        super().__init__()
+        if dim % num_heads:
+            raise ValueError("embed_dim must be divisible by num_heads")
+        self.nh, self.radius = num_heads, radius
+        self.scale = (dim // num_heads) ** -0.5
+        self.norm = ChannelNorm(dim)
+        self.donor_norm = ChannelNorm(donor_dim)
+        self.query = nn.Conv2d(dim, dim, 1, bias=False)
+        self.key = nn.Conv2d(donor_dim, dim, 1, bias=False)
+        self.value = nn.Conv2d(donor_dim, dim, 1, bias=False)
+        self.proj = nn.Conv2d(dim, dim, 1, bias=False)
+        self.cue_embed = nn.Conv2d(N_CUES, 16, 3, 1, 1)
+        self.cue_bias = nn.Conv2d(16, num_heads, 1)
+        # heads start from narrow to wide around the aligned position
+        axis = torch.arange(-radius, radius + 1).float()
+        dist = (axis[:, None] ** 2 + axis[None] ** 2).flatten()
+        spread = 0.25 * 16 ** (torch.arange(num_heads) / max(num_heads - 1, 1))
+        prior = -spread[:, None] * dist[None]
+        self.rel_bias = nn.Parameter(prior.clone())  # (heads, K)
+        self.null_key = nn.Parameter(torch.zeros(dim))
+        # with content scores at zero, null gets 1/5 of the weight next to two donors
+        self.null_bias = nn.Parameter(torch.log(prior.exp().sum(1) / 2))
+
+    def forward(self, x: Tensor, donors: Sequence[Donor]) -> Tensor:
+        b, c, h, w = x.shape
+        nh = self.nh
+
+        def heads(t: Tensor) -> Tensor:
+            return t.reshape(b * nh, c // nh, h, w)
+
+        q = self.query(self.norm(x)) * self.scale
+        logits, values = [], []
+        for donor in donors:
+            tokens = self.donor_norm(donor.tokens)
+            cues = F.leaky_relu(self.cue_embed(donor.cues), 0.2)
+            bias = self.cue_bias(cues) + (donor.valid - 1) * 1e4
+            for i, key in enumerate(_shifts(self.key(tokens), self.radius)):
+                score = heads(q * key).sum(dim=1, keepdim=True)
+                rel = self.rel_bias[:, i].view(1, nh, 1, 1)
+                logits.append(score + (bias + rel).reshape(b * nh, 1, h, w))
+            values += _shifts(self.value(tokens), self.radius)
+        null = heads(q * self.null_key.view(1, c, 1, 1)).sum(dim=1, keepdim=True)
+        null_bias = self.null_bias.view(1, nh, 1, 1).expand(b, nh, h, w)
+        logits.append(null + null_bias.reshape(b * nh, 1, h, w))
+
+        weight = F.softmax(torch.cat(logits, dim=1), dim=1)
+        out = weight[:, :1] * heads(values[0])
+        for i, value in enumerate(values[1:], 1):
+            out = out + weight[:, i : i + 1] * heads(value)
+        return x + self.proj(out.reshape(b, c, h, w))
+
+
+class PropagationCell(nn.Module):
+    """One recurrent step: read the aligned neighbour state, process, write a state.
+
+    The new state is a projection of normalised features, so its size is bounded by
+    the weights and can't grow over a long stream. It is stored at LR resolution
+    (pixel-shuffled), because warping unshuffled features can't express a motion
+    smaller than one unshuffle block. Its last channel is 1: an all-zero state
+    therefore means "no state", which is how streams start and reset.
+    """
+
+    def __init__(
+        self, dim: int, state_ch: int, unshuffle: int, body: nn.Module, num_heads: int
+    ) -> None:
+        super().__init__()
+        self.unshuffle = unshuffle
+        tokens = state_ch * unshuffle**2
+        self.fuse = DonorFusion(dim, tokens, num_heads)
+        self.body = body
+        self.norm = ChannelNorm(dim)
+        self.to_state = nn.Conv2d(dim, tokens, 1)
+
+    def forward(self, x: Tensor, donor: Donor | None) -> Tensor:
+        if donor is not None:
+            x = self.fuse(x, [donor])
+        h = self.to_state(self.norm(self.body(x)))
+        if self.unshuffle > 1:
+            h = F.pixel_shuffle(h, self.unshuffle)
+        return torch.cat([h, torch.ones_like(h[:, :1])], dim=1)
+
+
+class _HRResBlock(nn.Module):
+    def __init__(self, ch: int, dilation: int = 1) -> None:
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Conv2d(ch, ch, 3, 1, dilation, dilation=dilation),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(ch, ch, 3, 1, 1),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.body(x)
+
+
+@dataclass
+class RecurrentState:
+    """What a stream carries from one call to the next."""
+
+    h: Tensor  # (B, state_ch + 1, H, W): the past chain's state of ``x_prev``
+    x_prev: Tensor  # (B, 3, H, W): the padded frame it belongs to
+
+    def detach(self) -> RecurrentState:
+        return RecurrentState(self.h.detach(), self.x_prev.detach())
+
+
+# --- network --------------------------------------------------------------------
+
+
+class TFDATv3(nn.Module):
+    """Recurrent TFDAT. See the module docstring for the data flow.
+
+    ``output`` chooses what ``forward`` returns by default:
+
+    - ``"center"``: (B, T, 3, H, W) -> (B, 3, sH, sW), the centre frame of an odd
+      window, like TFDATv2. Trains on the same paired clips (HR for the centre frame
+      only) and exports to a one-input, one-output ONNX.
+    - ``"sequence"``: (B, T, 3, H, W) -> (B, T - lookahead, 3, sH, sW), with a carried
+      ``RecurrentState``. Needs HR for every output frame.
+
+    The weights are the same, so a model trained one way runs the other way.
+    """
+
+    def __init__(
+        self,
+        num_in_ch: int = 3,
+        num_out_ch: int = 3,
+        scale: int = 2,
+        clip_size: int = 5,
+        output: str = "center",
+        lookahead: int = 2,
+        embed_dim: int = 120,
+        num_groups: int = 4,
+        depth_per_group: int = 3,
+        prop_depth: int = 1,
+        state_ch: int | None = None,
+        num_heads: int = 4,
+        window_size: int = 8,
+        ffn_expansion_ratio: float = 2.0,
+        aim_reduction_ratio: int = 8,
+        group_block_pattern: list[str] | None = None,
+        drop_path_rate: float = 0.1,
+        mid_dim: int = 64,
+        upsampler_type: SampleMods3 = "pixelshuffle",
+        hr_refine_blocks: int = 0,
+        train_flow: bool = True,
+        flow_aux_weight: float = 0.1,
+        flow_aux_smooth_weight: float = 0.1,
+        flow_aux_anneal_iters: int = 100000,
+        flow_sup_weight: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if clip_size % 2 == 0:
+            raise ValueError("clip_size must be odd")
+        if output not in ("center", "sequence"):
+            raise ValueError(f"output must be 'center' or 'sequence', got {output!r}")
+        if lookahead < 0:
+            raise ValueError(f"lookahead must be >= 0, got {lookahead}")
+        pattern = group_block_pattern or ["spatial", "channel"]
+        self.clip_size = clip_size
+        self.output = output
+        self.lookahead = lookahead
+        self.upscale = scale
+        self.num_in_ch = num_in_ch
+        self.res_connect = num_in_ch == num_out_ch
+
+        # 1x and 2x run the trunk at 1/4 and 1/2 of the LR size
+        self.unshuffle = 4 // scale if scale <= 2 else 1
+        u = self.unshuffle
+        if state_ch is None:
+            # at least embed_dim values per trunk token
+            state_ch = max(16, math.ceil(embed_dim / u**2 / 8) * 8)
+        self.state_ch = state_ch
+
+        self.conv_first = nn.Sequential(
+            nn.Conv2d(num_in_ch * u**2, embed_dim, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(embed_dim, embed_dim, 3, 1, 1),
+        )
+
+        def group(drop_path: Sequence[float]) -> SimplifiedResidualGroup:
+            return SimplifiedResidualGroup(
+                embed_dim,
+                num_heads,
+                window_size,
+                ffn_expansion_ratio,
+                aim_reduction_ratio,
+                pattern,
+                drop_path,
+            )
+
+        # drop path stays out of the recurrence: its noise would build up over time
+        self.cell = PropagationCell(
+            embed_dim, state_ch, u, group([0.0] * prop_depth * len(pattern)), num_heads
+        )
+        self.fuse = DonorFusion(embed_dim, state_ch * u**2, num_heads)
+
+        depth = depth_per_group * len(pattern)
+        rates = torch.linspace(0, drop_path_rate, num_groups * depth).tolist()
+        self.groups = nn.Sequential(
+            *[group(rates[i * depth : (i + 1) * depth]) for i in range(num_groups)]
+        )
+        self.conv_after = nn.Conv2d(embed_dim, embed_dim, 3, 1, 1, bias=False)
+        self.upsampler = UniUpsampleV3(
+            upsampler_type,
+            4 if scale <= 2 else scale,
+            embed_dim,
+            num_out_ch,
+            mid_dim,
+            4,
+        )
+        self.hr_refine = nn.Sequential(
+            nn.Conv2d(num_out_ch, 32, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            *[_HRResBlock(32, 2 if i else 1) for i in range(hr_refine_blocks)],
+            nn.Conv2d(32, num_out_ch, 3, 1, 1),
+        )
+        self.apply(self._init_weights)
+        nn.init.zeros_(self.fuse.proj.weight)  # starts as the single-frame network
+        for fusion in (self.fuse, self.cell.fuse):
+            nn.init.zeros_(fusion.cue_bias.weight)
+        nn.init.zeros_(self.hr_refine[-1].weight)  # type: ignore[arg-type]
+        # after apply(): LRFlow has its own init
+        self.flow_net = LRFlow(num_in_ch)
+
+        self.align = math.lcm(u * window_size, FLOW_STRIDE * 4)
+
+        self.train_flow = train_flow
+        if not train_flow:
+            self.flow_net.requires_grad_(False)
+            flow_aux_weight = 0.0
+        self.flow_aux_weight = flow_aux_weight
+        self.flow_aux_smooth_weight = flow_aux_smooth_weight
+        self.flow_aux_anneal_iters = flow_aux_anneal_iters
+        self.flow_sup_weight = flow_sup_weight if train_flow else 0.0
+        self.flow_aux_loss: Tensor | None = None
+        self.flow_sup_loss: Tensor | None = None
+        self.register_buffer(
+            "_flow_aux_weight_buf", torch.tensor(flow_aux_weight), persistent=False
+        )
+        self._flow_aux_weight_buf: Tensor
+        self._flow_aux_ended = flow_aux_weight <= 0
+        self._iter_synced = False
+
+    @staticmethod
+    def _init_weights(m: nn.Module) -> None:
+        if isinstance(m, nn.Linear | nn.Conv2d):
+            trunc_normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+    @property
+    def is_recurrent(self) -> bool:
+        """Read by trainers that unroll sequences with a carried state."""
+        return self.output == "sequence"
+
+    # -- loading and auxiliary losses
+
+    def map_state_dict(self, state_dict: StateDict) -> StateDict:
+        """Keep what a TFDATv2 checkpoint shares with this network (stem, trunk,
+        upsampler, HR tail). Load it with ``strict_load_g: false``."""
+        if "temporal_fusion.emb_center.weight" not in state_dict:
+            return state_dict
+        own = self.state_dict()
+        return {
+            k: v
+            for k, v in state_dict.items()
+            if k in own and not k.startswith("flow_net.") and v.shape == own[k].shape
+        }
+
+    def set_current_iter(self, current_iter: int) -> None:
+        """Update the annealed flow loss weight, outside CUDA graph capture."""
+        self._iter_synced = True
+        weight = self._aux_weight(current_iter)
+        self._flow_aux_ended = weight <= 0.0
+        self._flow_aux_weight_buf.fill_(weight)
+
+    def _aux_weight(self, current_iter: int | None) -> float:
+        if current_iter is None or self.flow_aux_anneal_iters <= 0:
+            return self.flow_aux_weight
+        ramp = max(0.0, 1.0 - current_iter / self.flow_aux_anneal_iters)
+        return self.flow_aux_weight * ramp
+
+    @property
+    def aux_loss_state(self) -> bool:
+        """Whether the next training forward computes the photometric flow loss
+        (SRModel records its CUDA graph again when this changes)."""
+        return self.flow_aux_weight > 0 and not self._flow_aux_ended
+
+    def get_aux_losses(self, current_iter: int | None = None) -> dict[str, Tensor]:
+        """Flow losses of the last training forward."""
+        losses: dict[str, Tensor] = {}
+        if self.flow_sup_loss is not None:
+            losses["l_g_flow_sup"] = self.flow_sup_loss * self.flow_sup_weight
+        if self.flow_aux_loss is None:
+            return losses
+        if current_iter is None or self._iter_synced:
+            if not self._flow_aux_ended:
+                losses["l_g_flow_aux"] = self.flow_aux_loss * self._flow_aux_weight_buf
+        else:
+            weight = self._aux_weight(current_iter)
+            self._flow_aux_ended = weight <= 0.0
+            if weight > 0:
+                losses["l_g_flow_aux"] = self.flow_aux_loss * weight
+        return losses
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> TFDATv3:
+        # the losses of the last forward are non-leaf tensors, which can't be copied
+        saved = self.flow_aux_loss, self.flow_sup_loss
+        self.flow_aux_loss = self.flow_sup_loss = None
+        try:
+            result = self.__class__.__new__(self.__class__)
+            memo[id(self)] = result
+            for k, v in self.__dict__.items():
+                setattr(result, k, copy.deepcopy(v, memo))
+            return result
+        finally:
+            self.flow_aux_loss, self.flow_sup_loss = saved
+
+    def _flow_losses(
+        self,
+        frames: Tensor,
+        flow: Flow,
+        source: list[int],
+        target: list[int],
+        live: Tensor | None,
+        exact: Tensor | None,
+    ) -> None:
+        """Losses on the flows of all (source, target) frame pairs, (B*E, ...).
+
+        ``live`` (B, E) leaves out pairs across a cut. ``exact`` (B, T, 3, H, W) is
+        the true flow from each frame to the previous one on synthetic motion
+        (x, y, valid).
+        """
+        b = frames.shape[0]
+        total = flow.total()
+        if self.aux_loss_state:
+            src, tgt = (_merge_time(frames[:, i]) for i in (source, target))
+            keep = None if live is None else live.reshape(-1, 1, 1, 1).to(total.dtype)
+            error = (warp(src, flow) - tgt).abs()
+            if keep is None:
+                photo, smooth = error.mean(), flow_smoothness(total, tgt)
+            else:
+                share = keep.mean().clamp_min(1e-6)
+                photo = (error * keep).mean() / share
+                smooth = flow_smoothness(total * keep, tgt) / share
+            self.flow_aux_loss = photo + self.flow_aux_smooth_weight * smooth
+        if exact is not None and self.flow_sup_weight > 0:
+            past = [
+                e for e, (s, t) in enumerate(zip(source, target, strict=True)) if s < t
+            ]
+            pred = _split_time(total, b)[:, past].float()
+            true = exact[:, [target[e] for e in past]].float()
+            valid = true[:, :, 2:]
+            if live is not None:
+                valid = valid * live[:, past, None, None, None].to(valid.dtype)
+            epe = ((pred - true[:, :, :2]).square().sum(2, keepdim=True) + 1e-6).sqrt()
+            self.flow_sup_loss = (epe * valid).sum() / valid.sum().clamp_min(1.0)
+
+    # -- the network
+
+    def _donor(self, state: Tensor, base: Tensor, res: Tensor, cues: Tensor) -> Donor:
+        tokens = warp(state[:, :-1], Flow(base, res))
+        tokens = _unshuffle(tokens, self.unshuffle)
+        scale = FLOW_STRIDE // self.unshuffle
+        if scale > 1:
+            cues = F.interpolate(
+                cues, scale_factor=float(scale), mode="bilinear", align_corners=False
+            )
+        return Donor(tokens, cues, state[:, -1:, :1, :1])
+
+    def _cell(self, x: Tensor, state: Tensor | None, *flow: Tensor) -> Tensor:
+        return self.cell(x, None if state is None else self._donor(state, *flow))
+
+    def _reconstruct(self, x: Tensor, frame: Tensor) -> Tensor:
+        out = self.upsampler(self.conv_after(self.groups(x)) + x)
+        if self.res_connect:
+            if self.upscale > 1:
+                frame = F.interpolate(
+                    frame,
+                    scale_factor=float(self.upscale),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            out = out + frame
+        return out + self.hr_refine(out)
+
+    def _run(
+        self,
+        x: Tensor,
+        first: int,
+        n_out: int,
+        h0: Tensor | None = None,
+        need_state: bool = False,
+        reset: Tensor | None = None,
+        cut: Tensor | None = None,
+        exact_flow: Tensor | None = None,
+        use_checkpoint: bool = False,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Restore frames ``first`` to ``first + n_out - 1`` of padded ``x`` (B, T, ...).
+
+        With ``h0``, frame 0 is the frame that state belongs to; it only serves as
+        the source of the first warp. Returns the outputs, frame by frame along the
+        batch (n_out*B, ...), and, with ``need_state``, the past chain's state of the
+        last output frame.
+        """
+        # int(): batch and frame counts are structure, not values an ONNX trace may
+        # carry along; only height and width are ever dynamic
+        b, t_all = int(x.shape[0]), int(x.shape[1])
+        last = first + n_out - 1
+        anchor = h0 is not None
+
+        def call(fn: Any, *args: Any) -> Any:
+            if use_checkpoint and torch.is_grad_enabled():
+                return checkpoint(fn, *args, use_reentrant=False)
+            return fn(*args)
+
+        # Everything that doesn't depend on a state runs batched over frames.
+        skip = 1 if anchor else 0
+        images = _unshuffle(_merge_time(x[:, skip:]), self.unshuffle)
+        feats = _split_time(self.conv_first(images), b)
+
+        def feat(t: int) -> Tensor:
+            return feats[:, t - skip]
+
+        past = list(range(1, last + 1))  # t: flow from t - 1
+        future = list(range(first, t_all - 1))  # t: flow from t + 1
+        source = [t - 1 for t in past] + [t + 1 for t in future]
+        target = past + future
+        edge = {(s, t): e for e, (s, t) in enumerate(zip(source, target, strict=True))}
+        flows: list[Tensor] = []
+        if edge:
+            pyramid = [_split_time(f, b) for f in self.flow_net.encode(_merge_time(x))]
+            found = self.flow_net.estimate(
+                [_merge_time(f[:, source]) for f in pyramid],
+                [_merge_time(f[:, target]) for f in pyramid],
+            )
+            if self.training and self.train_flow:
+                closed = torch.zeros((b, t_all), dtype=torch.bool, device=x.device)
+                for mask in (reset, cut):
+                    closed = closed if mask is None else closed | mask.bool()
+                later = [max(s, t) for s, t in zip(source, target, strict=True)]
+                self._flow_losses(
+                    x,
+                    found.flow,
+                    source,
+                    target,
+                    None if reset is None and cut is None else ~closed[:, later],
+                    exact_flow,
+                )
+            flows = [_split_time(f, b) for f in (*found.flow, found.cues)]
+
+        def arriving(state: Tensor | None, s: int, t: int) -> Tensor | None:
+            """The state of frame ``s`` as frame ``t`` sees it: empty across a reset."""
+            if state is None or reset is None:
+                return state
+            keep = ~reset[:, max(s, t)].bool()
+            return state * keep.view(b, 1, 1, 1).to(state.dtype)
+
+        # The two chains share weights, so they advance together as one batch.
+        h: dict[int, Tensor | None] = {0: h0} if anchor else {}
+        ahead: dict[int, Tensor | None] = {}
+        chain_h = [(t, t - 1, h) for t in range(skip, last + 1 if need_state else last)]
+        chain_b = [(t, t + 1, ahead) for t in range(t_all - 1, first, -1)]
+        for i in range(max(len(chain_h), len(chain_b))):
+            steps = [c[i] for c in (chain_h, chain_b) if i < len(c)]
+            states = [arriving(store.get(s), s, t) for t, s, store in steps]
+            inputs = torch.cat([feat(t) for t, _, _ in steps])
+            if all(state is None for state in states):
+                new = call(self._cell, inputs, None)
+            else:
+                shape = (b, self.state_ch + 1, *x.shape[-2:])
+                empty = x.new_zeros(shape) if any(s is None for s in states) else None
+                donors = torch.cat([empty if s is None else s for s in states])  # type: ignore[misc]
+                # a chain's first frame has no flow; any will do for an empty state
+                edges = [edge.get((s, t), 0) for t, s, _ in steps]
+                flow = [torch.cat([f[:, e] for e in edges]) for f in flows]
+                new = call(self._cell, inputs, donors, *flow)
+            for (t, _, store), state in zip(steps, new.split(b), strict=True):
+                store[t] = state
+
+        # Fuse and reconstruct all output frames as one batch.
+        frames = range(first, last + 1)
+        fused = torch.cat([feat(t) for t in frames])
+        donors = []
+        for step, store in ((-1, h), (1, ahead)):
+            states = [arriving(store.get(t + step), t + step, t) for t in frames]
+            if all(state is None for state in states):
+                continue
+            states = [
+                x.new_zeros((b, self.state_ch + 1, *x.shape[-2:])) if s is None else s
+                for s in states
+            ]
+            edges = [edge.get((t + step, t), 0) for t in frames]
+            flow = [torch.cat([f[:, e] for e in edges]) for f in flows]
+            donors.append(self._donor(torch.cat(states), *flow))
+        if donors:
+            fused = self.fuse(fused, donors)
+        out = call(self._reconstruct, fused, torch.cat([x[:, t] for t in frames]))
+        return out, h.get(last) if need_state else None
+
+    def pad(self, x: Tensor) -> Tensor:
+        """Replicate the right and bottom border of (B, T, 3, H, W) up to ``align``."""
+        b, t, c, h, w = x.shape
+        ph, pw = -h % self.align, -w % self.align
+        if ph or pw:
+            x = F.pad(x.reshape(b * t, c, h, w), (0, pw, 0, ph), mode="replicate")
+            x = x.view(b, t, c, h + ph, w + pw)
+        return x
+
+    def _crop(self, out: Tensor, h: int, w: int) -> Tensor:
+        h, w = h * self.upscale, w * self.upscale
+        # no Slice when nothing is cropped: it hides the output's channel count from
+        # ONNX readers when height and width are dynamic
+        if out.shape[-2] == h and out.shape[-1] == w:
+            return out
+        return out[..., :h, :w]
+
+    def forward_center(self, x: Tensor) -> Tensor:
+        """The restored centre frame of (B, T, 3, H, W), T odd."""
+        h, w = x.shape[-2:]
+        out, _ = self._run(self.pad(x), int(x.shape[1]) // 2, 1)
+        return self._crop(out, h, w)
+
+    def forward_stream(
+        self, frames: Tensor, h: Tensor, lookahead: int
+    ) -> tuple[Tensor, Tensor]:
+        """One call of a stream, without padding (the ONNX export target).
+
+        ``frames`` (B, 1 + N + lookahead, 3, H, W): the last frame of the previous
+        call, N frames to restore, and the frames after them. ``h`` is the state the
+        previous call returned; all zeros starts a stream (the first frame is then
+        ignored). Returns the N restored frames and the new state.
+        """
+        n_out = int(frames.shape[1]) - 1 - lookahead
+        out, state = self._run(frames, 1, n_out, h0=h, need_state=True)
+        assert state is not None
+        return torch.stack(out.chunk(n_out), dim=1), state
+
+    def forward_sequence(
+        self,
+        x: Tensor,
+        state: RecurrentState | None = None,
+        reset_mask: Tensor | None = None,
+        cut_mask: Tensor | None = None,
+        n_out: int | None = None,
+        exact_flow: Tensor | None = None,
+        use_checkpoint: bool = False,
+    ) -> tuple[Tensor, RecurrentState]:
+        """Restore the first ``n_out`` frames of (B, T, 3, H, W); the rest are only
+        read ahead. The returned state continues the stream at frame ``n_out``.
+
+        ``reset_mask`` (B, T): a new scene starts at that frame. ``cut_mask`` (B, T):
+        leave the pair ending there out of the photometric flow loss.
+        """
+        h, w = x.shape[-2:]
+        n_out = max(1, x.shape[1] - self.lookahead) if n_out is None else n_out
+        x = self.pad(x)
+        last = x[:, n_out - 1]
+        if state is not None:
+            x = torch.cat([state.x_prev[:, None], x], dim=1)
+            reset_mask, cut_mask = (
+                None if m is None else F.pad(m.bool(), (1, 0), value=False)
+                for m in (reset_mask, cut_mask)
+            )
+        if exact_flow is not None:
+            pad_t = x.shape[1] - exact_flow.shape[1]
+            exact_flow = F.pad(
+                exact_flow,
+                (0, x.shape[-1] - w, 0, x.shape[-2] - h, 0, 0, pad_t, 0),
+            )
+        out, new = self._run(
+            x,
+            0 if state is None else 1,
+            n_out,
+            h0=None if state is None else state.h,
+            need_state=True,
+            reset=reset_mask,
+            cut=cut_mask,
+            exact_flow=exact_flow,
+            use_checkpoint=use_checkpoint,
+        )
+        assert new is not None
+        out = torch.stack(self._crop(out, h, w).chunk(n_out), dim=1)
+        return out, RecurrentState(new, last)
+
+    def forward(
+        self,
+        x: Tensor,
+        state: RecurrentState | None = None,
+        reset_mask: Tensor | None = None,
+        skip_mask: Tensor | None = None,
+        cut_mask: Tensor | None = None,
+        use_checkpoint: bool = False,
+        return_state: bool = False,
+        cam_flow: Tensor | None = None,
+        n_out: int | None = None,
+        layer_flow: Tensor | None = None,
+    ) -> Tensor | tuple[Tensor, RecurrentState]:
+        """Restore a window's centre frame or a sequence, depending on ``output``.
+
+        ``x`` is (B, T, 3, H, W), or (B, T*3, H, W) as vs-mlrt stacks frames. The
+        other arguments are the ones traiNNer's recurrent training passes and need
+        ``output: sequence``. ``skip_mask`` (held frames) is accepted and not needed:
+        a held frame is restored like any other, and the trainer leaves it out of
+        the loss.
+        """
+        if x.ndim == 4:
+            # int(): the frame count is part of the graph, never a dynamic dimension
+            frames = int(x.shape[1]) // self.num_in_ch
+            b, _, h, w = x.shape
+            x = x.view(b, frames, self.num_in_ch, h, w)
+        self.flow_aux_loss = self.flow_sup_loss = None
+        if self.output == "center":
+            return self.forward_center(x)
+        out, new = self.forward_sequence(
+            x,
+            state,
+            reset_mask,
+            cut_mask,
+            n_out,
+            _exact_flow(cam_flow, layer_flow, x),
+            use_checkpoint,
+        )
+        return (out, new) if return_state else out
+
+
+def _exact_flow(cam: Tensor | None, layer: Tensor | None, x: Tensor) -> Tensor | None:
+    """Known flow to the previous frame, (B, T, 3, H, W) as (x, y, valid), from a
+    camera move ``cam`` (B, T, 4) = (valid, zoom, tx, ty) and/or a dense ``layer``."""
+    if cam is None:
+        return layer
+    h, w = x.shape[-2:]
+    xx = torch.arange(w, device=x.device, dtype=torch.float32).view(1, 1, 1, w)
+    yy = torch.arange(h, device=x.device, dtype=torch.float32).view(1, 1, h, 1)
+    valid, zoom, tx, ty = cam.float()[..., None, None].unbind(2)
+    fx = ((zoom - 1) * xx + tx).expand(-1, -1, h, w)
+    fy = ((zoom - 1) * yy + ty).expand(-1, -1, h, w)
+    inside = (xx + fx >= 0) & (xx + fx <= w - 1) & (yy + fy >= 0) & (yy + fy <= h - 1)
+    known = torch.stack([fx, fy, (inside & (valid > 0)).float()], dim=2)
+    if layer is None:
+        return known
+    has_layer = layer[:, :, 2:].flatten(2).amax(2)[..., None, None, None] > 0
+    return torch.where(has_layer, layer.float(), known)
+
+
+@ARCH_REGISTRY.register()
+def tfdatv3(
+    num_in_ch: int = 3,
+    num_out_ch: int = 3,
+    scale: int = 4,
+    clip_size: int = 5,
+    output: str = "center",
+    lookahead: int = 2,
+    embed_dim: int = 120,
+    num_groups: int = 4,
+    depth_per_group: int = 3,
+    prop_depth: int = 1,
+    state_ch: int | None = None,
+    num_heads: int = 4,
+    window_size: int = 8,
+    ffn_expansion_ratio: float = 2.0,
+    aim_reduction_ratio: int = 8,
+    group_block_pattern: list[str] | None = None,
+    drop_path_rate: float = 0.1,
+    mid_dim: int = 64,
+    upsampler_type: SampleMods3 = "pixelshuffle",
+    hr_refine_blocks: int = 0,
+    train_flow: bool = True,
+    flow_aux_weight: float = 0.1,
+    flow_aux_smooth_weight: float = 0.1,
+    flow_aux_anneal_iters: int = 100000,
+    flow_sup_weight: float = 0.1,
+) -> TFDATv3:
+    return TFDATv3(
+        num_in_ch=num_in_ch,
+        num_out_ch=num_out_ch,
+        scale=scale,
+        clip_size=clip_size,
+        output=output,
+        lookahead=lookahead,
+        embed_dim=embed_dim,
+        num_groups=num_groups,
+        depth_per_group=depth_per_group,
+        prop_depth=prop_depth,
+        state_ch=state_ch,
+        num_heads=num_heads,
+        window_size=window_size,
+        ffn_expansion_ratio=ffn_expansion_ratio,
+        aim_reduction_ratio=aim_reduction_ratio,
+        group_block_pattern=group_block_pattern,
+        drop_path_rate=drop_path_rate,
+        mid_dim=mid_dim,
+        upsampler_type=upsampler_type,
+        hr_refine_blocks=hr_refine_blocks,
+        train_flow=train_flow,
+        flow_aux_weight=flow_aux_weight,
+        flow_aux_smooth_weight=flow_aux_smooth_weight,
+        flow_aux_anneal_iters=flow_aux_anneal_iters,
+        flow_sup_weight=flow_sup_weight,
+    )

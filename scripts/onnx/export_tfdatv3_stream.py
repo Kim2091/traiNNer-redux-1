@@ -1,0 +1,145 @@
+"""Export TFDATv3 as a stream step: frames and a state in, frames and a state out.
+
+``convert_to_onnx.py`` exports the window graph (one input, one output, no state),
+which any vs-mlrt host runs today. This graph is the cheaper way to run the same
+weights: the past is carried in the state instead of being read again for every
+frame. It needs a host that feeds ``state_out`` back in.
+
+    python scripts/onnx/export_tfdatv3_stream.py -opt options/onnx/TFDATv3/my.yml --frames 4 --lookahead 2
+
+Inputs, for N = ``--frames`` and K = ``--lookahead`` (H and W multiples of the
+printed spatial multiple; the host pads and crops):
+    frames     (1, 3 * (1 + N + K), H, W)  RGB 0..1: the last frame of the previous
+                                           call, the N frames to restore, then the
+                                           K frames after them
+    state      (1, S, H, W)                the previous call's state_out
+
+Outputs:
+    output     (1, 3 * N, H * scale, W * scale)
+    state_out  (1, S, H, W)
+
+- Start, seek or scene cut: pass an all-zero state. The first frame is then ignored
+  (pass any frame).
+- End of the video: repeat the last frame as the look-ahead.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Any
+
+import onnx
+import torch
+import yaml
+from torch import Tensor, nn
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from traiNNer.archs.tfdatv3_arch import TFDATv3, tfdatv3  # noqa: E402
+
+
+class StreamStep(nn.Module):
+    def __init__(self, net: TFDATv3, frames: int, lookahead: int) -> None:
+        super().__init__()
+        self.net = net
+        self.frames, self.lookahead = frames, lookahead
+
+    def forward(self, frames: Tensor, state: Tensor) -> tuple[Tensor, Tensor]:
+        c = self.net.num_in_ch
+        b, _, h, w = frames.shape
+        clip = frames.view(b, 1 + self.frames + self.lookahead, c, h, w)
+        out, state = self.net.forward_stream(clip, state, self.lookahead)
+        h, w = out.shape[-2:]
+        return out.reshape(b, self.frames * c, h, w), state
+
+
+def export_stream(
+    net: TFDATv3,
+    path: Path,
+    frames: int = 1,
+    lookahead: int = 2,
+    size: tuple[int, int] | None = None,
+    opset: int = 20,
+) -> None:
+    """Write the FP32 graph. ``size`` (H, W) fixes the frame size; None leaves it
+    dynamic."""
+    h, w = size or (4 * net.align, 6 * net.align)
+    if h % net.align or w % net.align:
+        raise ValueError(f"size must be a multiple of {net.align}, got {h}x{w}")
+    step = StreamStep(net.eval(), frames, lookahead)
+    names = {"inputs": ["frames", "state"], "outputs": ["output", "state_out"]}
+    axes = {n: {2: "height", 3: "width"} for n in ("frames", "state", "state_out")}
+    axes["output"] = {2: "out_height", 3: "out_width"}
+    count = net.num_in_ch * (1 + frames + lookahead)
+    with torch.inference_mode():
+        torch.onnx.export(
+            step,
+            (torch.rand(1, count, h, w), torch.zeros(1, net.state_ch + 1, h, w)),
+            str(path),
+            dynamo=False,
+            opset_version=opset,
+            input_names=names["inputs"],
+            output_names=names["outputs"],
+            dynamic_axes=None if size else axes,
+        )
+
+
+def load_net(config: dict[str, Any], weights: str | None) -> TFDATv3:
+    options = {k: v for k, v in config["network_g"].items() if k != "type"}
+    net = tfdatv3(scale=config.get("scale", 4), **options)
+    if weights:
+        if weights.endswith(".safetensors"):
+            from safetensors.torch import load_file
+
+            state: dict[str, Any] = load_file(weights)
+        else:
+            state = torch.load(weights, map_location="cpu", weights_only=True)
+        for key in ("params_ema", "params"):
+            if key in state:
+                state = state[key]
+                break
+        net.load_state_dict(state)
+    return net.eval()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("-opt", required=True, help="ONNX config (network_g, path)")
+    parser.add_argument("--weights", help="overrides path.pretrain_network_g")
+    parser.add_argument("--frames", type=int, default=1, help="frames per call")
+    parser.add_argument("--lookahead", type=int, default=2)
+    parser.add_argument("--size", help="HxW for a fixed size; dynamic without it")
+    parser.add_argument("--dtype", choices=("fp32", "fp16", "bf16"), default="fp32")
+    parser.add_argument("--opset", type=int, default=20)
+    parser.add_argument("--out", type=Path, help="default: onnx/<name>_stream_...onnx")
+    args = parser.parse_args()
+
+    config = yaml.safe_load(Path(args.opt).read_text(encoding="utf-8"))
+    weights = args.weights or (config.get("path") or {}).get("pretrain_network_g")
+    net = load_net(config, weights)
+    size = None
+    if args.size:
+        h, w = args.size.lower().split("x")
+        size = (int(h), int(w))
+    out = args.out or ROOT / "onnx" / (
+        f"{config['name']}_stream_n{args.frames}_k{args.lookahead}_{args.dtype}.onnx"
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    export_stream(net, out, args.frames, args.lookahead, size, args.opset)
+    if args.dtype != "fp32":
+        from convert_to_onnx import convert_onnx_to_low_precision
+
+        model = convert_onnx_to_low_precision(str(out), True, args.dtype, args.opset)
+        onnx.save(model, str(out))
+    onnx.checker.check_model(str(out))
+    print(f"Saved {out.absolute()}")
+    print(f"Spatial multiple: {net.align}, state channels: {net.state_ch + 1}")
+
+
+if __name__ == "__main__":
+    main()
