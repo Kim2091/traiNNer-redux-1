@@ -21,6 +21,7 @@ from traiNNer.archs.tfdatv3_arch import (
     _split,
     tfdatv3,
     warp,
+    warp_sharp,
 )
 
 SMALL: dict[str, Any] = {
@@ -73,6 +74,37 @@ def test_warp_matches_grid_sample(magnitude: float) -> None:
     split = _split(torch.zeros_like(flow), flow)
     assert split.res.abs().max() <= 0.5
     torch.testing.assert_close(warp(x, split), expected)
+
+
+@pytest.mark.parametrize("magnitude", [0.6, 30.0])
+def test_sharp_warp_matches_bicubic_grid_sample(magnitude: float) -> None:
+    x = torch.rand(2, 5, 40, 56, dtype=torch.float64)
+    flow = (torch.rand(2, 2, 40, 56, dtype=torch.float64) - 0.5) * 2 * magnitude
+    yy, xx = torch.meshgrid(torch.arange(40), torch.arange(56), indexing="ij")
+    px, py = flow[:, 0] + xx, flow[:, 1] + yy
+    grid = torch.stack([(2 * px + 1) / 56 - 1, (2 * py + 1) / 40 - 1], dim=-1)
+    expected = F.grid_sample(
+        x, grid, mode="bicubic", padding_mode="border", align_corners=False
+    )
+    split = _split(torch.zeros_like(flow), flow)
+    torch.testing.assert_close(warp_sharp(x, split), expected)
+    torch.testing.assert_close(warp_sharp(x, split, 2), expected)
+
+
+def test_sharp_warp_carries_fine_detail_over_many_steps() -> None:
+    # stripes 3 pixels wide, moved half a pixel to and fro: the worst case
+    x = torch.sin(torch.arange(96) * 2 * torch.pi / 3).expand(1, 1, 8, 96)
+    left = {}
+    for fn in (warp, warp_sharp):
+        y = x
+        for step in range(4):
+            shift = torch.full((1, 2, 8, 96), 0.5 if step % 2 else -0.5)
+            shift[:, 1] = 0
+            y = fn(y, _split(torch.zeros_like(shift), shift))
+        inner = slice(24, 72)
+        left[fn] = ((y * x)[..., inner].sum() / (x * x)[..., inner].sum()).item()
+    assert left[warp] < 0.1
+    assert left[warp_sharp] > 3 * left[warp]
 
 
 def test_split_flow_keeps_sub_pixel_motion_in_bf16() -> None:
@@ -361,8 +393,9 @@ def test_lookups_split_the_frame_pairs_only_for_inference() -> None:
         net.train()(x)
     # Before the gradients start: 4 matching steps on 1 pair, 1 step along time. After:
     # 4 matching steps on 4 pairs, 2 steps along time (the first in both directions
-    # at once), 2 neighbours fused.
-    assert sizes == [2] * 5 + [2 * 4] * 4 + [4, 2, 2, 2]
+    # at once), 2 neighbours fused. Moving a state takes 4 lookups, one per row.
+    before = [2] * 4 + [2] * 4
+    assert sizes == before + [2 * 4] * 4 + [4] * 4 + [2] * 4 + [2] * 8
 
 
 def test_channel_attention_matches_tfdatv2() -> None:

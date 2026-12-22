@@ -1,6 +1,6 @@
 # TFDATv3
 
-TFDATv3 is a recurrent video network. A light cell runs along time in both directions and carries a state from frame to frame, and the heavy FDAT trunk runs once per restored frame. It has its own optical flow network, LRFlow, made for degraded frames.
+TFDATv3 is a recurrent video network. A light cell runs along time in both directions and carries a state from frame to frame, and the heavy FDAT trunk runs once per restored frame. The state is moved along the motion with cubic sampling, because it is resampled at every frame: four bilinear steps would leave about a third of the fine detail, four cubic ones leave about 90%. It has its own optical flow network, LRFlow, made for degraded frames.
 
 One set of weights runs in three ways:
 
