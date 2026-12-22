@@ -269,7 +269,7 @@ def test_window_onnx(tmp_path: Path, scale: int) -> None:
     net = make(scale=scale)
     size = net.align  # the smallest: convert_to_onnx.py traces dynamic sizes at 32
     path = str(tmp_path / "window.onnx")
-    axes = {2: "height", 3: "width"}
+    axes = {0: "batch", 2: "height", 3: "width"}
     torch.onnx.export(
         net, (clip(5, size, size).flatten(1, 2),), path, dynamo=False, opset_version=17,
         input_names=["input"], output_names=["output"],
@@ -286,8 +286,8 @@ def test_window_onnx(tmp_path: Path, scale: int) -> None:
         if n.op_type == "Cast" and n.attribute[0].i == onnx.TensorProto.FLOAT
     ]  # fmt: skip
     session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-    for h, w in ((64, 96), (96, 160)):
-        x = clip(5, h, w).flatten(1, 2)
+    for b, h, w in ((1, 64, 96), (1, 96, 160), (3, 64, 96)):
+        x = clip(5, h, w, b).flatten(1, 2)
         got = session.run(None, {"input": x.numpy()})[0]
         with torch.no_grad():
             np.testing.assert_allclose(got, net(x).numpy(), atol=2e-4)
@@ -337,8 +337,9 @@ def test_upsampled_flow_keeps_a_small_remainder() -> None:
     assert up.total()[:, 0].max() > 30
 
 
-def test_lookups_run_one_by_one_without_gradients() -> None:
-    """All frame pairs at once would need gigabytes for one tensor at 1080p."""
+def test_lookups_split_the_frame_pairs_only_for_inference() -> None:
+    """All pairs at once would need gigabytes for one tensor at 1080p. Training stays
+    batched, also in the part of a clip that gets no gradients."""
     sizes: list[int] = []
     lookup = tfdatv3_arch._lookup  # noqa: SLF001
 
@@ -346,15 +347,22 @@ def test_lookups_run_one_by_one_without_gradients() -> None:
         sizes.append(x.shape[0])
         return lookup(x, ix, iy)
 
-    net, x = make(), clip(5)
+    net = make(clip_size=9, train_flow=False, train_lookahead=[1, 1], grad_frames=2)
+    x = clip(9, b=2)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(tfdatv3_arch, "_lookup", spy)
-        with torch.no_grad():
-            alone = net(x)
-        assert set(sizes) == {1}
-        batched = net(x)
-    assert max(sizes) > 1
-    torch.testing.assert_close(alone, batched, atol=1e-5, rtol=0)
+        split = net(x)
+        assert set(sizes) == {2}  # one pair of both clips
+        patch.setattr(tfdatv3_arch, "_in_parts", lambda fn, _, *args: fn(*args))
+        torch.testing.assert_close(split, net(x), atol=1e-5, rtol=0)
+        patch.undo()
+        patch.setattr(tfdatv3_arch, "_lookup", spy)
+        sizes.clear()
+        net.train()(x)
+    # Before the gradients start: 4 matching steps on 1 pair, 1 step along time. After:
+    # 4 matching steps on 4 pairs, 2 steps along time (the first in both directions
+    # at once), 2 neighbours fused.
+    assert sizes == [2] * 5 + [2 * 4] * 4 + [4, 2, 2, 2]
 
 
 def test_channel_attention_matches_tfdatv2() -> None:

@@ -102,22 +102,23 @@ def _pixel_grid(x: Tensor) -> tuple[Tensor, Tensor]:
     )
 
 
-def _one_by_one(fn: Callable[..., Tensor], *args: Tensor) -> Tensor:
-    """``fn`` on a batch, one entry after the other when no gradients are kept.
+def _in_parts(fn: Callable[..., Tensor], parts: int, *args: Tensor) -> Tensor:
+    """``fn`` on a batch of ``parts`` equal parts (a part per frame pair), one after
+    the other.
 
     For the per-pixel lookups, whose intermediate is many times the size of their
     result: at 1080p, nine frame pairs at once would need 1.9 GB for one of them in
-    BF16. With gradients every intermediate is kept anyway.
+    BF16. Only for inference: training keeps every intermediate anyway.
     """
-    b = int(args[0].shape[0])
-    if b == 1 or torch.is_grad_enabled():
+    if parts == 1:
         return fn(*args)
-    return torch.cat([fn(*(a[i : i + 1] for a in args)) for i in range(b)])
+    split = [_split_parts(a, parts) for a in args]
+    return torch.cat([fn(*(a[i] for a in split)) for i in range(parts)])
 
 
-def warp(x: Tensor, flow: Flow) -> Tensor:
+def warp(x: Tensor, flow: Flow, parts: int = 1) -> Tensor:
     """Bilinear backward warp of ``x`` (B, C, H, W), replicating the border."""
-    return _one_by_one(_warp, x, flow.base, flow.res)
+    return _in_parts(_warp, parts, x, flow.base, flow.res)
 
 
 def _warp(x: Tensor, base: Tensor, res: Tensor) -> Tensor:
@@ -169,10 +170,16 @@ def _merge_time(x: Tensor) -> Tensor:
     return x.reshape(-1, c, h, w)
 
 
-def _split_time(x: Tensor, b: int) -> Tensor:
+def _split_time(x: Tensor, t: int) -> Tensor:
     """(B*T, C, H, W) -> (B, T, C, H, W)."""
     c, h, w = x.shape[1:]
-    return x.reshape(b, -1, c, h, w)
+    return x.reshape(-1, t, c, h, w)
+
+
+def _split_parts(x: Tensor, n: int) -> Tensor:
+    """(N*B, C, H, W) -> (N, B, C, H, W)."""
+    c, h, w = x.shape[1:]
+    return x.reshape(n, -1, c, h, w)
 
 
 # --- optical flow -------------------------------------------------------------
@@ -248,17 +255,18 @@ class _MatchLevel(nn.Module):
         ctx: Tensor,
         flow: Flow,
         coarse: Tensor | None,
+        parts: int = 1,
     ) -> tuple[Flow, Tensor, Tensor]:
-        corr = _one_by_one(self._similarity, source, target, flow.base)
+        corr = _in_parts(self._similarity, parts, source, target, flow.base)
         temp = self.log_temp.clamp(max=math.log(100.0)).exp()
         p = F.softmax(corr * temp, dim=1)
         match = F.conv2d(p, _like(self.offsets, p))
         quality = (p * corr).sum(dim=1, keepdim=True)
 
-        parts = [corr, ctx, match / self.radius, flow.res, quality]
+        seen = [corr, ctx, match / self.radius, flow.res, quality]
         if coarse is not None:
-            parts.append(coarse)
-        hidden = self.body(torch.cat(parts, dim=1))
+            seen.append(coarse)
+        hidden = self.body(torch.cat(seen, dim=1))
         head = self.head(hidden)
         gate = torch.sigmoid(head[:, :1])
         res = gate * match + (1 - gate) * flow.res + head[:, 1:]
@@ -380,9 +388,13 @@ class LRFlow(nn.Module):
         )
 
     def estimate(
-        self, source: Sequence[Tensor], target: Sequence[Tensor]
+        self, source: Sequence[Tensor], target: Sequence[Tensor], pairs: int = 1
     ) -> FlowOutput:
-        """Flow that warps the source frame onto the target, from ``encode``'s output."""
+        """Flow that warps the source frame onto the target, from ``encode``'s output.
+
+        ``pairs``: the batch holds that many frame pairs, (pairs*B, ...).
+        """
+        parts = 1 if self.training else pairs
         coarse: Tensor | None = None
         zero = torch.zeros_like(target[2][:, :2])
         flow = Flow(zero, zero)
@@ -397,7 +409,12 @@ class LRFlow(nn.Module):
             hidden = coarse
             for _ in range(self.iters[level]):
                 flow, hidden, quality = self.levels[level](
-                    source[level], target[level], target[3 + level], flow, coarse
+                    source[level],
+                    target[level],
+                    target[3 + level],
+                    flow,
+                    coarse,
+                    parts,
                 )
                 if self.training:
                     found.append((flow.total(), FLOW_STRIDE << level))
@@ -1007,7 +1024,6 @@ class TFDATv3(nn.Module):
         the true flow from each frame to the previous one on synthetic motion
         (x, y, valid).
         """
-        b = frames.shape[0]
         total = flow.total()
         if self.aux_loss_state:
             src, tgt = (_merge_time(frames[:, i]) for i in (source, target))
@@ -1024,7 +1040,7 @@ class TFDATv3(nn.Module):
             past = [
                 e for e, (s, t) in enumerate(zip(source, target, strict=True)) if s < t
             ]
-            pred = _split_time(total, b)[:, past].float()
+            pred = _split_time(total, len(source))[:, past].float()
             true = exact[:, [target[e] for e in past]].float()
             valid = true[:, :, 2:]
             if live is not None:
@@ -1034,8 +1050,12 @@ class TFDATv3(nn.Module):
 
     # -- the network
 
-    def _donor(self, state: Tensor, base: Tensor, res: Tensor, cues: Tensor) -> Donor:
-        tokens = warp(state[:, :-1], Flow(base, res))
+    def _donor(
+        self, parts: int, state: Tensor, base: Tensor, res: Tensor, cues: Tensor
+    ) -> Donor:
+        """``parts``: how many frames' states the batch holds, (parts*B, ...)."""
+        parts = 1 if self.training else parts
+        tokens = warp(state[:, :-1], Flow(base, res), parts)
         tokens = _unshuffle(tokens, self.unshuffle)
         scale = FLOW_STRIDE // self.unshuffle
         if scale > 1:
@@ -1046,8 +1066,11 @@ class TFDATv3(nn.Module):
         # compile a graph that slices one pixel out, and a mean could overflow in bf16.
         return Donor(tokens, cues, state[:, -1:].amax((2, 3), keepdim=True))
 
-    def _cell(self, x: Tensor, state: Tensor | None, *flow: Tensor) -> Tensor:
-        return self.cell(x, None if state is None else self._donor(state, *flow))
+    def _cell(
+        self, x: Tensor, parts: int, state: Tensor | None, *flow: Tensor
+    ) -> Tensor:
+        donor = None if state is None else self._donor(parts, state, *flow)
+        return self.cell(x, donor)
 
     def _reconstruct(self, x: Tensor, frame: Tensor) -> Tensor:
         trunk = self.groups[self.encoder_groups :]
@@ -1084,9 +1107,10 @@ class TFDATv3(nn.Module):
         last output frame. ``reconstruct=False`` only advances the state: the outputs
         stay empty and there are no flow losses.
         """
-        # int(): batch and frame counts are structure, not values an ONNX trace may
-        # carry along; only height and width are ever dynamic
-        b, t_all = int(x.shape[0]), int(x.shape[1])
+        # int(): the frame count is structure, not a value an ONNX trace may carry
+        # along. The batch size is one: nothing below may turn it into a number.
+        t_all = int(x.shape[1])
+        empty_shape = (x.shape[0], self.state_ch + 1, *x.shape[-2:])
         last = first + n_out - 1
         anchor = h0 is not None
 
@@ -1101,7 +1125,7 @@ class TFDATv3(nn.Module):
         feats = self.conv_first(images)
         if self.encoder_groups:
             feats = call(self.groups[: self.encoder_groups], feats)
-        feats = _split_time(feats, b)
+        feats = _split_time(feats, t_all - skip)
 
         def feat(t: int) -> Tensor:
             return feats[:, t - skip]
@@ -1111,34 +1135,40 @@ class TFDATv3(nn.Module):
         source = [t - 1 for t in past] + [t + 1 for t in future]
         target = past + future
         edge = {(s, t): e for e, (s, t) in enumerate(zip(source, target, strict=True))}
-        flows: list[Tensor] = []
+        flows: list[Tensor] = []  # (E, B, ...)
         if edge:
-            pyramid = [_split_time(f, b) for f in self.flow_net.encode(_merge_time(x))]
+            pyramid = [
+                _split_time(f, t_all).transpose(0, 1)
+                for f in self.flow_net.encode(_merge_time(x))
+            ]
             found = self.flow_net.estimate(
-                [_merge_time(f[:, source]) for f in pyramid],
-                [_merge_time(f[:, target]) for f in pyramid],
+                [_merge_time(f[source]) for f in pyramid],
+                [_merge_time(f[target]) for f in pyramid],
+                pairs=len(source),
             )
+            flows = [_split_parts(f, len(source)) for f in (*found.flow, found.cues)]
             if self.training and self.train_flow and reconstruct:
-                closed = torch.zeros((b, t_all), dtype=torch.bool, device=x.device)
+                closed = torch.zeros(
+                    (x.shape[0], t_all), dtype=torch.bool, device=x.device
+                )
                 for mask in (reset, cut):
                     closed = closed if mask is None else closed | mask.bool()
                 later = [max(s, t) for s, t in zip(source, target, strict=True)]
                 self._flow_losses(
                     x,
-                    found.flow,
+                    Flow(*(_merge_time(f.transpose(0, 1)) for f in flows[:2])),
                     source,
                     target,
                     None if reset is None and cut is None else ~closed[:, later],
                     exact_flow,
                 )
-            flows = [_split_time(f, b) for f in (*found.flow, found.cues)]
 
         def arriving(state: Tensor | None, s: int, t: int) -> Tensor | None:
             """The state of frame ``s`` as frame ``t`` sees it: empty across a reset."""
             if state is None or reset is None:
                 return state
             keep = ~reset[:, max(s, t)].bool()
-            return state * keep.view(b, 1, 1, 1).to(state.dtype)
+            return state * keep.view(-1, 1, 1, 1).to(state.dtype)
 
         # The two chains share weights, so they advance together as one batch.
         h: dict[int, Tensor | None] = {0: h0} if anchor else {}
@@ -1150,17 +1180,18 @@ class TFDATv3(nn.Module):
             states = [arriving(store.get(s), s, t) for t, s, store in steps]
             inputs = torch.cat([feat(t) for t, _, _ in steps])
             if all(state is None for state in states):
-                new = call(self._cell, inputs, None)
+                new = call(self._cell, inputs, len(steps), None)
             else:
-                shape = (b, self.state_ch + 1, *x.shape[-2:])
-                empty = x.new_zeros(shape) if any(s is None for s in states) else None
+                none = any(state is None for state in states)
+                empty = x.new_zeros(empty_shape) if none else None
                 donors = torch.cat([empty if s is None else s for s in states])  # type: ignore[misc]
                 # a chain's first frame has no flow; any will do for an empty state
                 edges = [edge.get((s, t), 0) for t, s, _ in steps]
-                flow = [torch.cat([f[:, e] for e in edges]) for f in flows]
-                new = call(self._cell, inputs, donors, *flow)
-            for (t, _, store), state in zip(steps, new.split(b), strict=True):
-                store[t] = state
+                flow = [torch.cat([f[e] for e in edges]) for f in flows]
+                new = call(self._cell, inputs, len(steps), donors, *flow)
+            advanced = _split_parts(new, len(steps)) if len(steps) > 1 else [new]
+            for i_step, (t, _, store) in enumerate(steps):
+                store[t] = advanced[i_step]
 
         if not reconstruct:
             return x.new_zeros(0), h.get(last)
@@ -1173,13 +1204,10 @@ class TFDATv3(nn.Module):
             states = [arriving(store.get(t + step), t + step, t) for t in frames]
             if all(state is None for state in states):
                 continue
-            states = [
-                x.new_zeros((b, self.state_ch + 1, *x.shape[-2:])) if s is None else s
-                for s in states
-            ]
+            states = [x.new_zeros(empty_shape) if s is None else s for s in states]
             edges = [edge.get((t + step, t), 0) for t in frames]
-            flow = [torch.cat([f[:, e] for e in edges]) for f in flows]
-            donors.append(self._donor(torch.cat(states), *flow))
+            flow = [torch.cat([f[e] for e in edges]) for f in flows]
+            donors.append(self._donor(n_out, torch.cat(states), *flow))
         if donors:
             fused = self.fuse(fused, donors)
         out = call(self._reconstruct, fused, torch.cat([x[:, t] for t in frames]))
@@ -1249,7 +1277,7 @@ class TFDATv3(nn.Module):
         n_out = int(frames.shape[1]) - 1 - lookahead
         out, state = self._run(frames, 1, n_out, h0=h, need_state=True)
         assert state is not None
-        return torch.stack(out.chunk(n_out), dim=1), state
+        return _split_parts(out, n_out).transpose(0, 1), state
 
     def forward_sequence(
         self,
