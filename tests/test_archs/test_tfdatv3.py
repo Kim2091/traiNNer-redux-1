@@ -595,6 +595,32 @@ def load_script(name: str) -> Any:
     return module
 
 
+def test_labels_leave_out_what_the_flow_network_cannot_find() -> None:
+    script = load_script("training/train_lrflow.py")
+    picture = clip(1, 96, 192)[:, 0]
+    for shift, inside in ((10, 192 - 10), (80, 192 - 80)):  # content moves to the left
+
+        def teacher(target: Tensor, source: Tensor, shift: int = shift) -> Tensor:
+            flow = torch.zeros(1, 2, 96, 192)
+            flow[:, 0] = shift if target is picture else -shift
+            return flow
+
+        moved = picture.roll(shift, -1)
+        _, valid, visible = script.teacher_labels(teacher, picture, moved)
+        assert visible[..., :inside].all() and not visible[..., inside:].any()
+        # 80 px is beyond the search range, although it is visible
+        assert valid[..., :inside].any() == (shift <= script.SEARCH)
+        assert not valid[..., inside:].any()
+
+
+def test_training_skips_outlier_steps() -> None:
+    guard = load_script("training/train_lrflow.py").OutlierGuard()
+    assert not any(guard(1.0 + i % 3) for i in range(100))
+    assert guard(500.0) and guard(float("nan")) and guard(float("inf"))
+    assert not guard(5.0)
+    assert guard.skipped == 3
+
+
 def test_converter_traces_at_a_size_the_network_needs_no_padding_for() -> None:
     assert "tfdatv3" in REQUIRE_32_HW
     assert all(32 % make(scale=scale).align == 0 for scale in (1, 2, 4))

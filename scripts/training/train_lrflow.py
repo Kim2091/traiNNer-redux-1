@@ -13,7 +13,8 @@ degraded here (blur, halos, grain, chroma bleed, dot crawl, JPEG blocks, flicker
 What the labels are:
 - Teacher flow, kept only where it is believable: forward and backward flow agree,
   and it explains the clean frames at least as well as no motion does. RAFT was
-  never trained on flat, line-drawn animation, so it does fail there.
+  never trained on flat, line-drawn animation, so it does fail there. Motion out of
+  the frame, or beyond the 64 px that LRFlow searches, is left out as well.
 - For ``--exact`` of the pairs, exact flow instead: a still under a random camera
   move, with a second picture cut out and moving on its own path.
 
@@ -30,7 +31,9 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import statistics
 import sys
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
@@ -54,6 +57,7 @@ from traiNNer.archs.tfdatv3_arch import (
     warp,
 )
 
+SEARCH = 64  # how far LRFlow looks, in LR pixels
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 Array = np.ndarray
 
@@ -343,7 +347,31 @@ def teacher_labels(
         return F.avg_pool2d(diff, 7, 1, 3, count_include_pad=False)
 
     useful = error(warp_by(source, forth)) <= error(source) + 0.002
-    return forth, (agree & useful).float(), agree.float()
+    h, w = forth.shape[-2:]
+    x = forth[:, :1] + torch.arange(w, device=forth.device)
+    y = forth[:, 1:] + torch.arange(h, device=forth.device).view(-1, 1)
+    visible = agree & (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
+    # Labels that can't be reached make the training blow up: their error stays huge.
+    near = forth.abs().amax(1, keepdim=True) <= SEARCH
+    return forth, (visible & useful & near).float(), visible.float()
+
+
+class OutlierGuard:
+    """Tells which training steps to skip: those whose gradient is far larger than usual.
+    A few of them in a row can send the flow to infinity."""
+
+    def __init__(self, factor: float = 10.0, window: int = 200) -> None:
+        self.factor = factor
+        self.recent: deque[float] = deque(maxlen=window)
+        self.skipped = 0
+
+    def __call__(self, norm: float) -> bool:
+        usual = statistics.median(self.recent) if len(self.recent) >= 50 else math.inf
+        skip = not norm <= self.factor * usual  # also true for NaN
+        self.skipped += skip
+        if math.isfinite(norm):
+            self.recent.append(norm)
+        return skip
 
 
 def flow_loss(
@@ -508,6 +536,8 @@ def main() -> None:
         optimizer, args.rate, total_steps=args.iters + 1, pct_start=0.05
     )
 
+    guard = OutlierGuard()
+
     def save() -> None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         save_file(net.state_dict(), str(args.out))
@@ -528,11 +558,12 @@ def main() -> None:
         loss, parts = flow_loss(out, flow, valid, visible, batch["target"])
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-        optimizer.step()
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        if not guard(float(norm)):
+            optimizer.step()
         schedule.step()
         if step % 100 == 0:
-            print(f"{step}: loss {loss.item():.3f}, " + ", ".join(f"{k} {v:.3f}" for k, v in parts.items()), flush=True)  # fmt: skip
+            print(f"{step}: loss {loss.item():.3f}, " + ", ".join(f"{k} {v:.3f}" for k, v in parts.items()) + f", skipped {guard.skipped}", flush=True)  # fmt: skip
         if step % args.save_every == 0 or step == args.iters:
             save()
             if val:
