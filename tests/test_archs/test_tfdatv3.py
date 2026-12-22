@@ -31,17 +31,38 @@ from traiNNer.archs.tfdatv3_arch import (
 SMALL: dict[str, Any] = {
     "embed_dim": 32,
     "num_groups": 1,
-    "depth_per_group": 1,
     "drop_path_rate": 0.0,
     "mid_dim": 16,
 }
+SMALL_V2: dict[str, Any] = {**SMALL, "depth_per_group": 1}
+# the new trunk (the default; two blocks: one with shifted windows), and TFDATv2's
+NEW: dict[str, Any] = {"depth_per_group": 2}
+OLD: dict[str, Any] = {
+    "depth_per_group": 1,
+    "blocks": "fdat",
+    "full_size_path": False,
+}
+both_trunks = pytest.mark.parametrize("trunk", [NEW, OLD], ids=["new", "old"])
+
+
+def open_picture(net: TFDATv3) -> None:
+    """Training starts from "no change". After this, the trunk reaches the picture."""
+    torch.manual_seed(7)
+    if net.full_size is not None:
+        last = net.full_size.to_picture[-1]
+    else:
+        assert net.upsampler is not None
+        convs = [m for m in net.upsampler.modules() if isinstance(m, torch.nn.Conv2d)]
+        last = convs[-1]
+    torch.nn.init.normal_(last.weight, std=0.01)  # type: ignore[arg-type]
 
 
 def make(seed: int = 0, **kwargs: Any) -> TFDATv3:
     """A small network whose temporal path is open, as after training."""
     torch.manual_seed(seed)
-    options: dict[str, Any] = {"scale": 1, "clip_size": 5, **SMALL, **kwargs}
+    options: dict[str, Any] = {"scale": 1, "clip_size": 5, **SMALL, **NEW, **kwargs}
     net = tfdatv3(**options).eval()
+    open_picture(net)
     with torch.no_grad():
         for m in (net.fuse.proj, net.fuse.cue_bias, net.cell.fuse.cue_bias):
             m.weight.normal_(std=0.3)
@@ -49,6 +70,8 @@ def make(seed: int = 0, **kwargs: Any) -> TFDATv3:
             net.cell.memory.gate[-2].weight.normal_(std=0.3)  # type: ignore[union-attr]
         if net.detail is not None:
             net.detail.body[-1].weight.normal_(std=0.1)  # type: ignore[union-attr]
+        if net.full_size is not None:
+            net.full_size.near.weight.normal_(std=0.05)
         for level in net.flow_net.levels:
             level.head.weight.normal_(std=0.05)  # type: ignore[union-attr]
         net.flow_net.up_mask.weight.normal_(std=0.1)
@@ -129,11 +152,16 @@ def test_split_flow_keeps_sub_pixel_motion_in_bf16() -> None:
     assert plain_error > 5 * split_error
 
 
-@pytest.mark.parametrize("scale", [1, 2, 3, 4])
-def test_starts_as_the_single_frame_network(scale: int) -> None:
+@both_trunks
+@pytest.mark.parametrize("scale", [1, 2, 3, 4, 8])
+def test_starts_as_the_single_frame_network(scale: int, trunk: dict[str, Any]) -> None:
     torch.manual_seed(0)
-    net = tfdatv3(scale=scale, clip_size=5, **SMALL).eval()
+    net = tfdatv3(scale=scale, clip_size=5, **SMALL, **trunk).eval()
     x = clip(5, 40, 56)
+    with torch.no_grad():  # before any training: the enlarged frame itself
+        plain = F.interpolate(x[:, 2], scale_factor=float(scale), mode="bilinear")
+        torch.testing.assert_close(net(x), plain)
+    open_picture(net)
     other = torch.rand_like(x)
     other[:, 2] = x[:, 2]
     with torch.no_grad():
@@ -149,24 +177,27 @@ def assert_same(actual: Tensor, expected: Tensor) -> None:
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-4)
 
 
-def test_neighbours_matter_once_trained() -> None:
-    net, x = make(), clip(5)
+@both_trunks
+def test_neighbours_matter_once_trained(trunk: dict[str, Any]) -> None:
+    net, x = make(**trunk), clip(5)
     other = x.clone()
     other[:, 0] = 1 - other[:, 0]  # the farthest frame reaches the output
     with torch.no_grad():
         assert (net(x) - net(other)).abs().max() > 1e-5
 
 
-def test_time_reversal_changes_nothing() -> None:
-    net, x = make(), clip(7)
+@both_trunks
+def test_time_reversal_changes_nothing(trunk: dict[str, Any]) -> None:
+    net, x = make(**trunk), clip(7)
     with torch.no_grad():
         assert_same(net(x), net(x.flip(1)))
 
 
-def test_stream_equals_whole_sequence() -> None:
+@both_trunks
+def test_stream_equals_whole_sequence(trunk: dict[str, Any]) -> None:
     """Calls of any length give the same frames, given the same look-ahead, and the
     carried state doesn't depend on the look-ahead at all."""
-    net, x = make(output="sequence", lookahead=1), clip(8)
+    net, x = make(output="sequence", lookahead=1, **trunk), clip(8)
     with torch.no_grad():
         whole, end = net.forward_sequence(x, n_out=7)
         state: RecurrentState | None = None
@@ -218,15 +249,18 @@ def test_state_stays_bounded_over_a_long_stream() -> None:
     assert max(peaks[100:]) < 1.5 * max(peaks[:20])
 
 
+@both_trunks
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_whole_network_in_half_precision(dtype: torch.dtype) -> None:
+def test_whole_network_in_half_precision(
+    dtype: torch.dtype, trunk: dict[str, Any]
+) -> None:
     """Every weight and activation cast, as an exported graph's converter does.
 
     The accuracy is measured with the motion of the full-precision run: an untrained
     network's matches are close calls, which any rounding decides differently.
     """
-    net, x = make(), clip(5)
-    half = make().to(dtype)
+    net, x = make(**trunk), clip(5)
+    half = make(**trunk).to(dtype)
     found: list[FlowOutput] = []
     estimate = net.flow_net.estimate
 
@@ -336,27 +370,39 @@ def test_memory_without_a_state_is_the_current_frame() -> None:
     torch.testing.assert_close(memory(new, None), new, rtol=0, atol=0)
 
 
-def test_detail_stage_sees_memory_and_neighbouring_frames() -> None:
+@both_trunks
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_details_come_from_memory_and_neighbouring_frames(
+    scale: int, trunk: dict[str, Any]
+) -> None:
     """Each source on its own changes the output, pixel by pixel."""
-    stage = make().detail
-    assert stage is not None
+    net = make(scale=scale, **trunk)
     torch.manual_seed(1)
-    state_ch = tfdatv3(scale=1, clip_size=5, **SMALL).state_ch
     frame, moved = torch.rand(1, 3, 16, 16), torch.rand(1, 3, 16, 16)
-    pixels, cues = torch.rand(1, state_ch, 16, 16), torch.rand(1, N_CUES, 16, 16)
+    pixels = torch.rand(1, net.state_ch, 16, 16)
+    cues = torch.rand(1, N_CUES, 16, 16)
+    picture = torch.rand(1, 3 * scale**2, 16, 16)
+    tokens = torch.rand(1, 32, 16 // net.unshuffle, 16 // net.unshuffle)
+
+    def finish(donors: list[tuple[Donor, Tensor]]) -> Tensor:
+        if net.detail is not None:
+            return net.detail(frame, picture, donors)
+        assert net.full_size is not None
+        _, kept = net.full_size.encode(frame)
+        return net.full_size.decode(tokens, frame, kept, donors)
 
     def run(pixels: Tensor, moved: Tensor, valid: float = 1.0) -> Tensor:
         donor = Donor(pixels, cues, torch.full((1, 1, 1, 1), valid), pixels, cues)
-        return stage(frame, frame, [(donor, moved)])
+        return finish([(donor, moved)])
 
     with torch.no_grad():
         plain = run(pixels, moved)
-        for channel in range(state_ch):
+        for channel in range(net.state_ch):
             other = pixels.clone()
             other[:, channel] += 1
             assert (run(other, moved) - plain).abs().max() > 1e-4
         assert (run(pixels, moved + 1) - plain).abs().max() > 1e-4
-        alone = stage(frame, frame, [])
+        alone = finish([])
         torch.testing.assert_close(run(pixels, moved, 0.0), alone, rtol=0, atol=0)
 
 
@@ -364,12 +410,11 @@ def test_detail_stage_sees_memory_and_neighbouring_frames() -> None:
 def test_new_parts_start_as_no_change(scale: int) -> None:
     """A checkpoint without memory, detail stage, refinement block and large filters
     gives the same picture in a network that has them."""
-    old = make(
-        scale=scale, memory_ch=0, detail_ch=0, local_kernel=3, hr_refine_blocks=0
-    )
+    small: dict[str, Any] = {"memory_ch": 0, "detail_ch": 0, "local_kernel": 3}
+    old = make(scale=scale, hr_refine_blocks=0, **small, **OLD)
     with torch.no_grad():
         old.hr_refine[-1].weight.normal_(std=0.05)  # type: ignore[union-attr]
-    net = tfdatv3(scale=scale, clip_size=5, **SMALL).eval()
+    net = tfdatv3(scale=scale, clip_size=5, **SMALL, **OLD).eval()
     assert net.cell.memory is not None and net.detail is not None
     result = net.load_state_dict(net.map_state_dict(old.state_dict()), strict=False)
     assert not result.unexpected_keys
@@ -380,25 +425,39 @@ def test_new_parts_start_as_no_change(scale: int) -> None:
         assert_same(net(x), old(x))
 
 
-def test_all_new_parts_learn() -> None:
-    net = make(train_flow=False).train()
+@both_trunks
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_every_part_learns(scale: int, trunk: dict[str, Any]) -> None:
+    net = make(scale=scale, train_flow=False, **trunk).train()
     net(clip(5)).square().mean().backward()
-    for part in (net.cell.memory, net.detail):
-        assert part is not None
+    parts = (net.cell, net.fuse, net.groups, net.detail, net.full_size)
+    for part in parts:
+        if part is None:
+            continue
         for name, weight in part.named_parameters():
+            if ".inter." in name and weight.grad is None:
+                continue  # an FDAT block has the gates of both kinds, and uses one
             assert weight.grad is not None and weight.grad.abs().max() > 0, name
 
 
-def test_memory_needs_the_detail_stage() -> None:
-    with pytest.raises(ValueError, match="detail_ch"):
-        tfdatv3(scale=1, detail_ch=0, **SMALL)
-    with pytest.raises(ValueError, match="odd"):
-        tfdatv3(scale=1, local_kernel=6, **SMALL)
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"detail_ch": 0, **OLD}, "detail_ch"),
+        ({"detail_ch": 0, "memory_ch": 0}, "detail_ch"),
+        ({"local_kernel": 6}, "odd"),
+        ({"blocks": "convnext"}, "blocks"),
+        ({"upsampler_type": "dysample"}, "pixelshuffle"),
+    ],
+)
+def test_options_that_do_not_fit(options: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        tfdatv3(scale=1, **SMALL, **options)
 
 
 def test_loads_the_shared_part_of_tfdatv2() -> None:
-    v2 = tfdatv2(scale=1, clip_size=5, **SMALL)
-    net = tfdatv3(scale=1, clip_size=5, **SMALL)
+    v2 = tfdatv2(scale=1, clip_size=5, **SMALL_V2)
+    net = tfdatv3(scale=1, clip_size=5, **SMALL, **OLD)
     mapped = net.map_state_dict(v2.state_dict())
     result = net.load_state_dict(mapped, strict=False)
     assert not result.unexpected_keys
@@ -418,9 +477,10 @@ def test_loads_the_shared_part_of_tfdatv2() -> None:
 def test_more_refinement_blocks_keep_the_trained_refinement(
     blocks: int, merged: bool
 ) -> None:
-    v2 = tfdatv2(scale=1, clip_size=5, **SMALL)
+    v2 = tfdatv2(scale=1, clip_size=5, **SMALL_V2)
     torch.nn.init.normal_(v2.hr_refine[-1].weight, std=0.05)  # type: ignore[arg-type]
-    net = tfdatv3(scale=1, clip_size=5, hr_refine_blocks=blocks, **SMALL)
+    net = tfdatv3(scale=1, clip_size=5, hr_refine_blocks=blocks, **SMALL, **OLD)
+    assert net.hr_refine is not None and v2.hr_refine is not None
     state = v2.state_dict()
     if merged:  # what train_lrflow.py --merge leaves of it
         old = ("flow_net.", "temporal_fusion.", "align_refine.")
@@ -452,11 +512,12 @@ DIRECTML_OPS = {
 }  # fmt: skip
 
 
-@pytest.mark.parametrize("scale", [1, 2])
-def test_window_onnx(tmp_path: Path, scale: int) -> None:
+@both_trunks
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_window_onnx(tmp_path: Path, scale: int, trunk: dict[str, Any]) -> None:
     onnx = pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")
-    net = make(scale=scale)
+    net = make(scale=scale, **trunk)
     size = net.align  # the smallest: convert_to_onnx.py traces dynamic sizes at 32
     path = str(tmp_path / "window.onnx")
     axes = {0: "batch", 2: "height", 3: "width"}
