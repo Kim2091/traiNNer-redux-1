@@ -1,0 +1,57 @@
+# TFDATv3
+
+TFDATv3 is a recurrent video network. A light cell runs along time in both directions and carries a state from frame to frame, and the heavy FDAT trunk runs once per restored frame. It has its own optical flow network, LRFlow, made for degraded frames.
+
+One set of weights runs in three ways:
+
+| Mode | Input and output | Use |
+|---|---|---|
+| Window (`output: center`) | an odd number of frames in, the middle one out | the same training data and the same kind of ONNX file as TFDATv2 |
+| Sequence (`output: sequence`) | a clip in, every frame out | training with a carried state; needs HR for every output frame and a trainer that carries the state |
+| Stream (ONNX only) | new frames and a state in, restored frames and a state out | the cheapest way to restore a video; needs a player that feeds the state back |
+
+Multiply-adds per restored 640x480 frame at the default size, in billions (convolutions and matrix products):
+
+| | 1x | 2x |
+|---|---|---|
+| TFDATv2, 9 frames | 219 | 648 |
+| TFDATv3 window, 9 frames | 301 | 840 |
+| TFDATv3 stream, 4 frames per call, 2 read ahead | 143 | 483 |
+
+So a window costs about a third more than TFDATv2, and a stream about a third less.
+
+## Train
+
+1. Train the flow network first. A large flow network sees your clean frames, and LRFlow learns to find the same motion in the degraded ones:
+
+   ```bash
+   python scripts/training/train_lrflow.py --hr data/clips/hr --lr data/clips/lr --scale 2 --out lrflow.safetensors
+   ```
+
+   Leave out `--lr` to have the clean frames degraded for you. `--hr` needs consecutive frames; single stills also work, with synthetic motion only.
+2. Put the flow weights into a starting checkpoint. `--base` can be a TFDATv2 or TFDATv3 model:
+
+   ```bash
+   python scripts/training/train_lrflow.py --merge lrflow.safetensors --base tfdatv2.safetensors --out v3_init.safetensors
+   ```
+3. Create a config with `python train.py --new tfdatv3 --scale 2 --name 2x_my_model`. Set `pretrain_network_g` to the new checkpoint, `strict_load_g: false`, and `train_flow: false` in `network_g`. The rest works as for TFDATv2.
+
+You can skip steps 1 and 2 and leave `train_flow: true`. The flow then learns from the LR frames alone, which is less accurate.
+
+## Export
+
+**Window:** `convert_to_onnx.py`, as for TFDATv2. Frame sizes must be a multiple of 32 at 1x and of 16 at 2x and 4x. For Vapourkit, put a file named `<model>.onnx.contract.json` next to the model, with the multiple and the scale in it: `{"spatialMultiple": 16, "scale": 2}`.
+
+**Stream:**
+
+```bash
+python scripts/onnx/export_tfdatv3_stream.py -opt options/onnx/TFDATv3/my.yml --frames 4 --lookahead 2
+```
+
+The head of the script describes the inputs and outputs.
+
+**Precision and opset:**
+
+- **DirectML:** use `opset: 19` for fp32. At opset 20, ONNX Runtime runs `Gelu` on the CPU, once per block, which is slow. DirectML has no bf16.
+- **bf16:** ONNX has bf16 convolutions from opset 22 on. Below it, the converter keeps every convolution in fp32. The stream exporter takes care of this. `convert_to_onnx.py` stops at opset 20, so export fp32 there and let the player convert it.
+- **fp16:** needs a fixed frame size.

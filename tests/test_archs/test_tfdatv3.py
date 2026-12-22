@@ -245,14 +245,17 @@ def test_loads_the_shared_part_of_tfdatv2() -> None:
 
 # Ops with a DirectML kernel in ONNX Runtime, plus the shape and index ops it runs
 # on the CPU next to them.
+# The ops of a default-size network that ran with DirectML (ONNX Runtime 1.24.4). At a
+# dynamic size ONNX Runtime keeps the size arithmetic among them on the CPU. "Gelu" is
+# left out: in an fp32 graph of opset 20 it falls back to the CPU, once per block.
 DIRECTML_OPS = {
-    "Add", "And", "Cast", "Concat", "Constant", "ConstantOfShape", "Conv", "Div",
-    "Equal", "Erf", "Expand", "Floor", "Gather", "Gelu", "GlobalAveragePool",
-    "Greater", "Identity", "LayerNormalization", "LeakyRelu", "Less", "MatMul",
-    "Max", "Min", "Mul", "Not", "Or", "Pad", "Range", "ReduceL2", "ReduceMean",
-    "ReduceSum", "Reshape", "Resize", "Shape", "Sigmoid", "Slice", "Softmax",
-    "SpaceToDepth", "DepthToSpace", "Split", "Sqrt", "Squeeze", "Sub", "Tanh",
-    "Transpose", "Unsqueeze", "Where", "Exp", "Clip", "Pow", "Neg", "Mod",
+    "Add", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape", "Conv",
+    "DepthToSpace", "Div", "Equal", "Erf", "Exp", "Expand", "Floor", "Gather",
+    "GlobalAveragePool", "Greater", "Identity", "LayerNormalization", "LeakyRelu",
+    "Less", "MatMul", "Max", "Min", "Mul", "Or", "Pad", "Pow", "Range", "ReduceL2",
+    "ReduceMax", "ReduceSum", "Reshape", "Resize", "Shape", "Sigmoid", "Slice",
+    "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tanh", "Transpose", "Unsqueeze",
+    "Where",
 }  # fmt: skip
 
 
@@ -280,17 +283,39 @@ def test_window_onnx(tmp_path: Path, scale: int) -> None:
             np.testing.assert_allclose(got, net(x).numpy(), atol=2e-4)
 
 
-def test_stream_onnx(tmp_path: Path) -> None:
-    """Two calls of the exported step match the network, the second one fed with the
-    first one's state."""
-    onnx = pytest.importorskip("onnx")
-    ort = pytest.importorskip("onnxruntime")
+def load_exporter() -> Any:
     path = Path(__file__).resolve().parents[2] / "scripts/onnx/export_tfdatv3_stream.py"
     spec = importlib.util.spec_from_file_location("export_tfdatv3_stream", path)
     assert spec is not None and spec.loader is not None
     export = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(export)
+    return export
 
+
+def test_fixed_size_onnx_slices_no_single_pixel(tmp_path: Path) -> None:
+    """DirectML can't compile a graph that cuts a 1x1 picture out of a larger one
+    ("The parameter is incorrect"), though ONNX Runtime's CPU runs it."""
+    onnx = pytest.importorskip("onnx")
+    file = tmp_path / "stream.onnx"
+    load_exporter().export_stream(make(scale=2), file, size=(64, 96))
+    model = onnx.shape_inference.infer_shapes(onnx.load(str(file)), data_prop=True)
+    shapes = {
+        v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
+        for v in model.graph.value_info
+    }
+    slices = [n for n in model.graph.node if n.op_type == "Slice"]
+    assert any(len(shapes.get(n.output[0], [])) == 4 for n in slices)
+    for node in slices:
+        shape = shapes.get(node.output[0], [])
+        assert len(shape) != 4 or shape[2:] != [1, 1], node.name
+
+
+def test_stream_onnx(tmp_path: Path) -> None:
+    """Two calls of the exported step match the network, the second one fed with the
+    first one's state."""
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    export = load_exporter()
     net = make(scale=2)
     file = tmp_path / "stream.onnx"
     export.export_stream(net, file, frames=2, lookahead=1)

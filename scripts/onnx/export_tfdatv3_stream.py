@@ -21,6 +21,9 @@ Outputs:
 - FP32 at a dynamic size suits a host that converts the graph itself (Vapourkit's
   TensorRT builder does). With --size, bf16 and fp16 convert in seconds; a dynamic
   bf16 graph takes minutes.
+- Opset 19 is the default because ONNX Runtime's DirectML runs the fp32 Gelu of opset
+  20 on the CPU, once per block. BF16 graphs are raised to opset 22, the first one
+  with bf16 convolutions.
 - Start, seek or scene cut: pass an all-zero state. The first frame is then ignored
   (pass any frame).
 - End of the video: repeat the last frame as the look-ahead.
@@ -65,7 +68,7 @@ def export_stream(
     frames: int = 1,
     lookahead: int = 2,
     size: tuple[int, int] | None = None,
-    opset: int = 20,
+    opset: int = 19,
 ) -> None:
     """Write the FP32 graph. ``size`` (H, W) fixes the frame size; None leaves it
     dynamic."""
@@ -119,12 +122,14 @@ def main() -> None:
     parser.add_argument("--lookahead", type=int, default=2)
     parser.add_argument("--size", help="HxW for a fixed size; dynamic without it")
     parser.add_argument("--dtype", choices=("fp32", "fp16", "bf16"), default="fp32")
-    parser.add_argument("--opset", type=int, default=20)
+    parser.add_argument("--opset", type=int, default=19)
     parser.add_argument("--out", type=Path, help="default: onnx/<name>_stream_...onnx")
     args = parser.parse_args()
 
     config = yaml.safe_load(Path(args.opt).read_text(encoding="utf-8"))
     weights = args.weights or (config.get("path") or {}).get("pretrain_network_g")
+    if not weights:
+        print("No weights given: exporting a randomly initialized network")
     net = load_net(config, weights)
     size = None
     if args.size:

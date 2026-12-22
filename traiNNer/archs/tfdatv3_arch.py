@@ -996,7 +996,9 @@ class TFDATv3(nn.Module):
             cues = F.interpolate(
                 cues, scale_factor=float(scale), mode="bilinear", align_corners=False
             )
-        return Donor(tokens, cues, state[:, -1:, :1, :1])
+        # The last channel is all 1, or all 0 without a state. amax: DirectML can't
+        # compile a graph that slices one pixel out, and a mean could overflow in bf16.
+        return Donor(tokens, cues, state[:, -1:].amax((2, 3), keepdim=True))
 
     def _cell(self, x: Tensor, state: Tensor | None, *flow: Tensor) -> Tensor:
         return self.cell(x, None if state is None else self._donor(state, *flow))
