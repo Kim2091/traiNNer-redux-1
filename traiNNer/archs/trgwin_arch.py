@@ -148,6 +148,29 @@ def warp_sharp(x: Tensor, flow: Flow, parts: int = 1) -> Tensor:
     return _in_parts(_warp_sharp, parts, x, flow.base, flow.res)
 
 
+def warp_grid_sample(x: Tensor, flow: Flow) -> Tensor:
+    """``warp_sharp`` with ``F.grid_sample``: the same result, about ten times as fast
+    in TensorRT.
+
+    Its coordinates count from -1 to 1 over the whole frame, so they must stay FP32:
+    in BF16 they are off by several pixels. A graph with this inside may only be
+    converted by something that knows (``export_trgwin_stream.py`` does).
+    """
+    h, w = x.shape[-2:]
+    xx, yy = _pixel_grid(x)
+    bx, by = flow.base.int().chunk(2, dim=1)
+    dx, dy = flow.res.float().chunk(2, dim=1)
+    # whole pixels are added up as integers, so that only the small rest is rounded
+    gx = ((xx + bx).float() + dx + 0.5) * (2 / w) - 1
+    gy = ((yy + by).float() + dy + 0.5) * (2 / h) - 1
+    grid = torch.cat([gx, gy], dim=1).permute(0, 2, 3, 1)
+    with torch.autocast(x.device.type, enabled=False):
+        out = F.grid_sample(
+            x.float(), grid, "bicubic", padding_mode="border", align_corners=False
+        )
+    return _like(out, x)
+
+
 def _sample_point(x: Tensor, base: Tensor, res: Tensor) -> tuple[Tensor, ...]:
     """Whole pixel ``x0``, ``y0`` (int32) and remainder ``dx``, ``dy`` in [0, 1)."""
     xx, yy = _pixel_grid(x)
@@ -883,6 +906,9 @@ class TRGWIN(nn.Module):
         self.flow_net = LRFlow(num_in_ch)
 
         self.align = math.lcm(u * window_size, FLOW_STRIDE * 4)
+        # How states and frames are moved, see ``warp_grid_sample``. Not an option of the
+        # model: both ways give the same result.
+        self.grid_sample = False
 
         self.train_flow = train_flow
         if not train_flow:
@@ -1021,7 +1047,10 @@ class TRGWIN(nn.Module):
         carried = state[:, :-1]
         if frame is not None:  # in one go: a lookup costs little more for more channels
             carried = torch.cat([carried, _like(frame, state)], dim=1)
-        moved = warp_sharp(carried, Flow(base, res), parts)
+        if self.grid_sample:
+            moved = warp_grid_sample(carried, Flow(base, res))
+        else:
+            moved = warp_sharp(carried, Flow(base, res), parts)
         pixels = moved[:, : self.state_ch]
         tokens = _unshuffle(moved[:, : self.token_ch], self.unshuffle)
         pixel_cues = _up_nearest(cues, FLOW_STRIDE)

@@ -23,6 +23,7 @@ from traiNNer.archs.trgwin_arch import (
     RecurrentState,
     _split,
     warp,
+    warp_grid_sample,
     warp_sharp,
 )
 
@@ -102,6 +103,8 @@ def test_sharp_warp_matches_bicubic_grid_sample(magnitude: float) -> None:
     split = _split(torch.zeros_like(flow), flow)
     torch.testing.assert_close(warp_sharp(x, split), expected)
     torch.testing.assert_close(warp_sharp(x, split, 2), expected)
+    fast = warp_grid_sample(x.float(), Flow(*(f.float() for f in split)))
+    torch.testing.assert_close(fast, expected.float(), atol=2e-4, rtol=0)
 
 
 def test_sharp_warp_carries_fine_detail_over_many_steps() -> None:
@@ -639,7 +642,7 @@ def test_stream_onnx(tmp_path: Path) -> None:
     export = load_script("onnx/export_trgwin_stream.py")
     net = make(scale=2)
     file = tmp_path / "stream.onnx"
-    export.export_stream(net, file, frames=2, lookahead=1)
+    export.export_stream(net, file, frames=2, lookahead=1, fast_warp=False)
     assert {n.op_type for n in onnx.load(str(file)).graph.node} <= DIRECTML_OPS
     session = ort.InferenceSession(str(file), providers=["CPUExecutionProvider"])
     x = clip(5, 48, 80)
@@ -653,3 +656,57 @@ def test_stream_onnx(tmp_path: Path) -> None:
         assert out.shape == (1, 6, 96, 160)
         np.testing.assert_allclose(out, expected.flatten(1, 2).numpy(), atol=5e-4)
         np.testing.assert_allclose(got, want.numpy(), atol=2e-3)
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+def test_fast_warp_keeps_its_coordinates_exact(tmp_path: Path, dtype: str) -> None:
+    """GridSample gives the same frames, and a bf16 graph still computes its
+    coordinates in fp32."""
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    export = load_script("onnx/export_trgwin_stream.py")
+    net = make()
+    file = tmp_path / "stream.onnx"
+    size = (64, 96)
+    export.export_stream(net, file, frames=1, lookahead=1, size=size)
+    model = onnx.load(str(file))
+    keep = export.coordinate_nodes(model)
+    warps = [n for n in model.graph.node if n.op_type == "GridSample"]
+    assert warps
+    assert len(keep) < 40 * len(warps)  # the coordinates, not the network behind them
+    # the picture's way to the output stays fp32 as well, up to the last convolution
+    picture = {n.name: n.op_type for n in model.graph.node}
+    ops = [picture[name] for name in export.picture_nodes(model)]
+    assert "Add" in ops and "Conv" not in ops and len(ops) < 40
+    if dtype == "fp32":
+        x, state = clip(3, *size).flatten(1, 2), torch.rand(1, net.state_ch + 1, *size)
+        state[:, -1:] = 1
+        session = ort.InferenceSession(str(file), providers=["CPUExecutionProvider"])
+        out, _ = session.run(None, {"frames": x.numpy(), "state": state.numpy()})
+        with torch.no_grad():
+            expected, _ = net.forward_stream(clip(3, *size), state, lookahead=1)
+        np.testing.assert_allclose(out, expected.flatten(1, 2).numpy(), atol=5e-4)
+        return
+    convert = pytest.importorskip("convert_to_onnx")
+    model = convert.convert_onnx_to_low_precision(
+        str(file), True, dtype, 22, "auto", keep, ["GridSample"]
+    )
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in onnx.shape_inference.infer_shapes(model).graph.value_info
+    }
+    made_by = {out: n for n in model.graph.node for out in n.output}
+    for node in model.graph.node:
+        if node.op_type == "GridSample":
+            todo, seen = [node.input[1]], 0
+            while todo:
+                source = made_by.get(todo.pop())
+                if source is None or source.op_type in ("Split", "Slice", "Cast"):
+                    continue
+                kind = types.get(source.output[0])
+                assert kind != onnx.TensorProto.BFLOAT16, source.name
+                seen += kind == onnx.TensorProto.FLOAT
+                todo += source.input
+            assert seen >= 4
+            # it samples in fp32, not only from fp32 coordinates
+            assert types.get(node.input[0]) != onnx.TensorProto.BFLOAT16

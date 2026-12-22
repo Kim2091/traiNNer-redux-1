@@ -1,5 +1,6 @@
 import copy
 import os
+import re
 import time
 from collections.abc import Sequence
 from logging import Logger
@@ -14,7 +15,10 @@ import torch
 from modelopt.onnx.autocast import convert_to_mixed_precision
 from modelopt.onnx.autocast.nodeclassifier import NodeRuleBase
 from onnx import ModelProto, TensorProto
-from onnxconverter_common.float16 import convert_float_to_float16
+from onnxconverter_common.float16 import (
+    DEFAULT_OP_BLOCK_LIST,
+    convert_float_to_float16,
+)
 from onnxslim import slim
 from rich.traceback import install
 from torch import Tensor
@@ -277,7 +281,11 @@ def convert_onnx_to_low_precision(
     dtype: DType,
     opset: int,
     io_dtype: IODType = "auto",
+    nodes_to_exclude: Sequence[str] = (),
+    ops_to_exclude: Sequence[str] = (),
 ) -> ModelProto:
+    """``nodes_to_exclude`` (names) and ``ops_to_exclude`` (types) stay fp32. A node
+    that the step to a newer opset replaces gets a new name: exclude its type."""
     if dtype == "fp32":
         if io_dtype == "fp16":
             raise ValueError("io_dtype: fp16 requires dtype fp16 or bf16")
@@ -312,7 +320,8 @@ def convert_onnx_to_low_precision(
             init_max=max_val,
             custom_rule=custom_rule,
             opset=opset,
-            op_types_to_exclude=["ConvTranspose"],
+            op_types_to_exclude=["ConvTranspose", *ops_to_exclude],
+            nodes_to_exclude=[f"^{re.escape(name)}$" for name in nodes_to_exclude],
         )
         validate_low_precision(model)
     except:  # noqa: E722
@@ -322,7 +331,12 @@ def convert_onnx_to_low_precision(
                 "Failed to convert to fp16 with NVIDIA Model Optimizer, falling back to legacy fp16 conversion."
             )
             model = onnx.load(onnx_path)
-            model = convert_float_to_float16(model, keep_io_types=keep_io_types)
+            model = convert_float_to_float16(
+                model,
+                keep_io_types=keep_io_types,
+                op_block_list=[*DEFAULT_OP_BLOCK_LIST, *ops_to_exclude],
+                node_block_list=list(nodes_to_exclude),
+            )
             validate_low_precision(model)
         else:
             raise

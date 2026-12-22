@@ -25,7 +25,7 @@ Multiply-adds per restored 640x480 frame at the default size, in billions (convo
 | TRGWIN window, 9 frames | 317 | 846 |
 | TRGWIN stream, 4 frames per call, 2 read ahead | 162 | 517 |
 
-So a window costs 30 to 45% more than TFDATv2, and a stream 20 to 26% less.
+So a window costs 30 to 45% more than TFDATv2, and a stream 20 to 26% less. The time on a GPU differs, see [Export](#export).
 
 ## Train
 
@@ -60,13 +60,23 @@ Optional settings in `network_g`:
 
 **Window:** `convert_to_onnx.py`, as for TFDATv2. Frame sizes must be a multiple of 32 at 1x and of 16 at 2x and 4x. For Vapourkit, put a file named `<model>.onnx.contract.json` next to the model, with the multiple and the scale in it: `{"spatialMultiple": 16, "scale": 2}`.
 
-**Stream:**
+**Stream:** the normal way to play a trained model. It needs a player that carries the state from call to call. Vapourkit does this from the version after 2.2.0 on, with TensorRT.
 
 ```bash
 python scripts/onnx/export_trgwin_stream.py -opt options/onnx/TRGWIN/my.yml --frames 4 --lookahead 2
 ```
 
-The head of the script describes the inputs and outputs.
+Import the fp32 file into Vapourkit and choose BF16 or FP16 there. No `.contract.json` is needed, as the file itself holds the multiple and the scale. For another player, the head of the script describes the inputs and outputs.
+
+By default the stream moves its states with `GridSample`, which TensorRT runs about ten times as fast as the lookup that training and the window export use. The pictures are the same. Its coordinates must stay fp32, though: a converter that turns them into bf16 or fp16 shifts the picture by several pixels. Vapourkit's builder and `--dtype` keep them. For any other converter, and for DirectML, export with `--warp lookup`.
+
+**Speed** in TensorRT, BF16, at 672x448 and 1x, on an RTX 5080:
+
+| | per output frame |
+|---|---|
+| stream, 4 frames per call, 2 ahead | 13 ms (`--warp lookup`: 20 ms) |
+| window of 9 frames | 37 ms (26 ms with `GridSample`) |
+| for comparison: TFDATv2, 9 frames | 13 ms |
 
 **Precision and opset:**
 
