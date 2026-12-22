@@ -2371,6 +2371,37 @@ flow_aux_weight: 0.1
 flow_aux_smooth_weight: 0.1
 flow_aux_anneal_iters: 100000
 ```
+### TFDATv3
+#### tfdatv3
+
+
+```yaml
+type: tfdatv3
+num_in_ch: 3
+num_out_ch: 3
+clip_size: 5
+output: center
+lookahead: 2
+embed_dim: 120
+num_groups: 4
+depth_per_group: 3
+prop_depth: 1
+state_ch: ~
+num_heads: 4
+window_size: 8
+ffn_expansion_ratio: 2.0
+aim_reduction_ratio: 8
+group_block_pattern: ~
+drop_path_rate: 0.1
+mid_dim: 64
+upsampler_type: pixelshuffle
+hr_refine_blocks: 0
+train_flow: true
+flow_aux_weight: 0.1
+flow_aux_smooth_weight: 0.1
+flow_aux_anneal_iters: 100000
+flow_sup_weight: 0.1
+```
 ### TSCUNet
 #### tscunet
 

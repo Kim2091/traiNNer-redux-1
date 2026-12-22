@@ -102,6 +102,7 @@ ARCHS_WITHOUT_CHANNELS_LAST = {
     "temporalspanv2",
     "tfdat",
     "tfdatv2",
+    "tfdatv3",
 }
 
 # A set of arch names whose arch requires a minimum
@@ -133,7 +134,14 @@ REQUIRE_64_HW = {
     "swin2sr_s",
     "sst_large",
 }
-TEMPORAL_ARCHS = {"tscunet", "temporalspan", "temporalspanv2", "tfdat", "tfdatv2"}
+TEMPORAL_ARCHS = {
+    "tscunet",
+    "temporalspan",
+    "temporalspanv2",
+    "tfdat",
+    "tfdatv2",
+    "tfdatv3",
+}
 
 # Deprecated archs, mapped to the reason shown to users. A deprecated arch stays
 # registered so existing models still train, test and export, but building it
@@ -1371,6 +1379,18 @@ ALL_ARCHS: list[ArchInfo] = [
         "video_override": True,
         "extras": {
             "flow_aux_weight": "0.1  # auxiliary optical-flow supervision weight (annealed to 0 over flow_aux_anneal_iters); set 0 to disable.",
+            "flow_aux_smooth_weight": "0.1",
+            "flow_aux_anneal_iters": "100000",
+        },
+    },
+    {
+        "names": ["TFDATv3"],
+        "scales": [1, 2, 4],
+        "pth_override": True,
+        "video_override": True,
+        "extras": {
+            "train_flow": "true  # Set false to keep a flow network that was trained with scripts/training/train_lrflow.py fixed.",
+            "flow_aux_weight": "0.1  # Weight of the flow loss (annealed to 0 over flow_aux_anneal_iters). Only used while train_flow is true.",
             "flow_aux_smooth_weight": "0.1",
             "flow_aux_anneal_iters": "100000",
         },

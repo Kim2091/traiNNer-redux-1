@@ -18,6 +18,9 @@ Outputs:
     output     (1, 3 * N, H * scale, W * scale)
     state_out  (1, S, H, W)
 
+- FP32 at a dynamic size suits a host that converts the graph itself (Vapourkit's
+  TensorRT builder does). With --size, bf16 and fp16 convert in seconds; a dynamic
+  bf16 graph takes minutes.
 - Start, seek or scene cut: pass an all-zero state. The first frame is then ignored
   (pass any frame).
 - End of the video: repeat the last frame as the look-ahead.
@@ -69,7 +72,8 @@ def export_stream(
     h, w = size or (4 * net.align, 6 * net.align)
     if h % net.align or w % net.align:
         raise ValueError(f"size must be a multiple of {net.align}, got {h}x{w}")
-    step = StreamStep(net.eval(), frames, lookahead)
+    # eval() on the wrapper: the exporter puts the wrapper's own mode back afterwards
+    step = StreamStep(net, frames, lookahead).eval()
     names = {"inputs": ["frames", "state"], "outputs": ["output", "state_out"]}
     axes = {n: {2: "height", 3: "width"} for n in ("frames", "state", "state_out")}
     axes["output"] = {2: "out_height", 3: "out_width"}
@@ -126,15 +130,22 @@ def main() -> None:
     if args.size:
         h, w = args.size.lower().split("x")
         size = (int(h), int(w))
+    if args.dtype == "fp16" and size is None:
+        parser.error("--dtype fp16 needs a fixed --size, such as --size 480x640")
     out = args.out or ROOT / "onnx" / (
         f"{config['name']}_stream_n{args.frames}_k{args.lookahead}_{args.dtype}.onnx"
     )
     out.parent.mkdir(parents=True, exist_ok=True)
     export_stream(net, out, args.frames, args.lookahead, size, args.opset)
     if args.dtype != "fp32":
-        from convert_to_onnx import convert_onnx_to_low_precision
+        from convert_to_onnx import convert_onnx_to_low_precision, ort_basic_optimize
+        from traiNNer.utils.logger import get_root_logger
 
-        model = convert_onnx_to_low_precision(str(out), True, args.dtype, args.opset)
+        # Fewer nodes first: the converter's time grows with their number squared.
+        ort_basic_optimize(str(out), get_root_logger())
+        # ONNX has bf16 convolutions from opset 22 on; below it they all stay fp32.
+        opset = max(args.opset, 22) if args.dtype == "bf16" else args.opset
+        model = convert_onnx_to_low_precision(str(out), True, args.dtype, opset)
         onnx.save(model, str(out))
     onnx.checker.check_model(str(out))
     print(f"Saved {out.absolute()}")
