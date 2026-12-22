@@ -135,10 +135,11 @@ def degrade(frames: list[Array], rng: np.random.Generator) -> list[Array]:
         dy, dx = offset
         for q in quality:  # one block grid for the whole clip
             x = cv2.copyMakeBorder(x, dy, 0, dx, 0, cv2.BORDER_REPLICATE)
-            _, code = cv2.imencode(".jpg", x, [cv2.IMWRITE_JPEG_QUALITY, q])
+            bgr = np.ascontiguousarray(x[..., ::-1])
+            _, code = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, q])
             decoded = cv2.imdecode(code, cv2.IMREAD_COLOR)
             assert decoded is not None
-            x = decoded[dy : dy + h, dx : dx + w]
+            x = decoded[dy : dy + h, dx : dx + w, ::-1]
         out.append(x.astype(np.float32) / 255)
     return out
 
@@ -273,6 +274,10 @@ class FlowPairs(Dataset[dict[str, Tensor]]):
             images = [self._clean(p) for p in pair]
             if self.lr_of:
                 images += [read(self.lr_of[p]) for p in pair]
+                if len({im.shape for im in images}) > 1:
+                    raise ValueError(
+                        f"{self.lr_of[pair[0]]} is not 1/{self.scale} the size of {pair[0]}"
+                    )
             target, source, *seen = self._crop(images, rng)
             seen = seen or degrade([target, source], rng)
 
@@ -347,10 +352,11 @@ def flow_loss(
 
     coarse = pred.new_zeros(())
     for i, (level, stride) in enumerate(reversed(out.levels)):
-        weight = F.avg_pool2d(valid, stride)
-        goal = F.avg_pool2d(flow * valid, stride) / weight.clamp_min(1e-3)
-        gap = (level.float() * stride - goal).abs().sum(1, keepdim=True)
-        coarse = coarse + 0.8**i * mean(gap, (weight > 0.5).float())
+        # Against every pixel under the vector, not their mean: at a motion edge the
+        # mean is a motion that neither side has, while this settles on the larger side.
+        full = F.interpolate(level.float() * stride, scale_factor=float(stride))
+        gap = (full - flow).abs().sum(1, keepdim=True)
+        coarse = coarse + 0.8**i * mean(gap, valid)
 
     hidden = 1 - F.avg_pool2d(visible, 4)
     occlusion = F.binary_cross_entropy_with_logits(occluded, hidden)

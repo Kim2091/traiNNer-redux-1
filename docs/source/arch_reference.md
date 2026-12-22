@@ -2385,6 +2385,7 @@ lookahead: 2
 embed_dim: 120
 num_groups: 4
 depth_per_group: 3
+encoder_groups: 0
 prop_depth: 1
 state_ch: ~
 num_heads: 4
@@ -2396,6 +2397,8 @@ drop_path_rate: 0.1
 mid_dim: 64
 upsampler_type: pixelshuffle
 hr_refine_blocks: 0
+train_lookahead: ~
+grad_frames: 4
 train_flow: true
 flow_aux_weight: 0.1
 flow_aux_smooth_weight: 0.1

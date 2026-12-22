@@ -116,6 +116,7 @@ REQUIRE_32_HW = {
     "escrealm_xl",
     "srformerv2",
     "temporalspanv2",
+    "tfdatv3",
 }
 REQUIRE_64_HW = {
     "cascadedgaze",

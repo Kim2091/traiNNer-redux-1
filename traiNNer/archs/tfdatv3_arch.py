@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -64,6 +64,12 @@ class Flow(NamedTuple):
         return self.base + self.res
 
 
+def _like(x: Tensor, other: Tensor) -> Tensor:
+    """``x`` in the type of ``other``. Leaves no Cast behind when nothing changes: the
+    exporter writes one for every ``to()``, and FP16 converters stumble over it."""
+    return x if x.dtype == other.dtype else x.to(other.dtype)
+
+
 def _split(base: Tensor, res: Tensor) -> Flow:
     """Move whole pixels from ``res`` to ``base``, leaving ``res`` in [-0.5, 0.5]."""
     whole = torch.floor(res + 0.5).detach()
@@ -71,22 +77,18 @@ def _split(base: Tensor, res: Tensor) -> Flow:
 
 
 def _lookup(x: Tensor, ix: Tensor, iy: Tensor) -> Tensor:
-    """``x`` (B, C, H, W) at whole pixels ``ix``, ``iy`` (B, K, H, W), int64, clamped
+    """``x`` (B, C, H, W) at whole pixels ``ix``, ``iy`` (B, K, H, W), int32, clamped
     to the frame. Returns (B*H*W, K, C). One Gather with one index per point (not
     per channel)."""
     b, c, h, w = x.shape
     k = ix.shape[1]
-    zero = torch.zeros(1, dtype=torch.long, device=x.device)
-    # Min/Max rather than Clip: TensorRT has no int64 Clip
-    ix = torch.minimum(
-        torch.maximum(ix, zero),
-        torch.full((1,), w - 1, dtype=torch.long, device=x.device),
-    )
-    iy = torch.minimum(
-        torch.maximum(iy, zero),
-        torch.full((1,), h - 1, dtype=torch.long, device=x.device),
-    )
-    batch = torch.arange(b, device=x.device).view(b, 1, 1, 1) * (h * w)
+    zero = torch.zeros(1, dtype=torch.int32, device=x.device)
+    right = torch.full((1,), w - 1, dtype=torch.int32, device=x.device)
+    bottom = torch.full((1,), h - 1, dtype=torch.int32, device=x.device)
+    ix = torch.minimum(torch.maximum(ix, zero), right)
+    iy = torch.minimum(torch.maximum(iy, zero), bottom)
+    batch = torch.arange(b, dtype=torch.int32, device=x.device).view(b, 1, 1, 1)
+    batch = batch * (h * w)
     index = (iy * w + ix + batch).permute(0, 2, 3, 1).reshape(-1)
     return x.permute(0, 2, 3, 1).reshape(-1, c).index_select(0, index).view(-1, k, c)
 
@@ -95,18 +97,35 @@ def _pixel_grid(x: Tensor) -> tuple[Tensor, Tensor]:
     """Integer x and y of every pixel, broadcastable to (B, K, H, W)."""
     h, w = x.shape[-2:]
     return (
-        torch.arange(w, device=x.device).view(1, 1, 1, w),
-        torch.arange(h, device=x.device).view(1, 1, h, 1),
+        torch.arange(w, dtype=torch.int32, device=x.device).view(1, 1, 1, w),
+        torch.arange(h, dtype=torch.int32, device=x.device).view(1, 1, h, 1),
     )
+
+
+def _one_by_one(fn: Callable[..., Tensor], *args: Tensor) -> Tensor:
+    """``fn`` on a batch, one entry after the other when no gradients are kept.
+
+    For the per-pixel lookups, whose intermediate is many times the size of their
+    result: at 1080p, nine frame pairs at once would need 1.9 GB for one of them in
+    BF16. With gradients every intermediate is kept anyway.
+    """
+    b = int(args[0].shape[0])
+    if b == 1 or torch.is_grad_enabled():
+        return fn(*args)
+    return torch.cat([fn(*(a[i : i + 1] for a in args)) for i in range(b)])
 
 
 def warp(x: Tensor, flow: Flow) -> Tensor:
     """Bilinear backward warp of ``x`` (B, C, H, W), replicating the border."""
+    return _one_by_one(_warp, x, flow.base, flow.res)
+
+
+def _warp(x: Tensor, base: Tensor, res: Tensor) -> Tensor:
     b, c, h, w = x.shape
     xx, yy = _pixel_grid(x)
-    low = torch.floor(flow.res)
-    dx, dy = (flow.res - low).chunk(2, dim=1)
-    bx, by = (flow.base.long() + low.long()).chunk(2, dim=1)
+    low = torch.floor(res)
+    dx, dy = (res - low).chunk(2, dim=1)
+    bx, by = (base.int() + low.int()).chunk(2, dim=1)
     x0, y0 = xx + bx, yy + by
     points = _lookup(
         x,
@@ -116,7 +135,7 @@ def warp(x: Tensor, flow: Flow) -> Tensor:
     weights = torch.cat(
         [(1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy], dim=1
     )
-    weights = weights.permute(0, 2, 3, 1).reshape(-1, 4, 1).to(x.dtype)
+    weights = _like(weights.permute(0, 2, 3, 1).reshape(-1, 4, 1), x)
     return (points * weights).sum(dim=1).view(b, h, w, c).permute(0, 3, 1, 2)
 
 
@@ -192,7 +211,7 @@ class _MatchLevel(nn.Module):
     ) -> None:
         super().__init__()
         self.radius = radius
-        axis = torch.arange(-radius, radius + 1)
+        axis = torch.arange(-radius, radius + 1, dtype=torch.int32)
         oy, ox = torch.meshgrid(axis, axis, indexing="ij")
         k = ox.numel()
         self.register_buffer("ox", ox.reshape(1, k, 1, 1), persistent=False)
@@ -213,6 +232,15 @@ class _MatchLevel(nn.Module):
         )
         self.head = nn.Conv2d(hidden, 3, 3, 1, 1)  # gate, correction x and y
 
+    def _similarity(self, source: Tensor, target: Tensor, base: Tensor) -> Tensor:
+        """(B, K, H, W): every target pixel against its K candidates."""
+        b, c, h, w = target.shape
+        xx, yy = _pixel_grid(target)
+        bx, by = base.int().chunk(2, dim=1)
+        near = _lookup(source, xx + bx + self.ox, yy + by + self.oy)  # (N, K, C)
+        corr = near @ target.permute(0, 2, 3, 1).reshape(-1, c, 1)
+        return corr.view(b, h, w, -1).permute(0, 3, 1, 2)
+
     def forward(
         self,
         source: Tensor,
@@ -221,15 +249,10 @@ class _MatchLevel(nn.Module):
         flow: Flow,
         coarse: Tensor | None,
     ) -> tuple[Flow, Tensor, Tensor]:
-        b, c, h, w = target.shape
-        xx, yy = _pixel_grid(target)
-        bx, by = flow.base.long().chunk(2, dim=1)
-        near = _lookup(source, xx + bx + self.ox, yy + by + self.oy)  # (N, K, C)
-        corr = near @ target.permute(0, 2, 3, 1).reshape(-1, c, 1)
-        corr = corr.view(b, h, w, -1).permute(0, 3, 1, 2)
-
-        p = F.softmax(corr * self.log_temp.exp(), dim=1)
-        match = F.conv2d(p, self.offsets.to(p.dtype))
+        corr = _one_by_one(self._similarity, source, target, flow.base)
+        temp = self.log_temp.clamp(max=math.log(100.0)).exp()
+        p = F.softmax(corr * temp, dim=1)
+        match = F.conv2d(p, _like(self.offsets, p))
         quality = (p * corr).sum(dim=1, keepdim=True)
 
         parts = [corr, ctx, match / self.radius, flow.res, quality]
@@ -332,9 +355,8 @@ class LRFlow(nn.Module):
         ctx = [f4, f8, f16]
         match = []
         for f, proj in zip(ctx, self.to_match, strict=True):
-            m = proj(f)
-            m = m * m.shape[1] ** -0.5  # keeps the sum of squares small in FP16
-            match.append(m / (m.square().sum(dim=1, keepdim=True) + 1e-6).sqrt())
+            m = proj(f) * proj.out_channels**-0.5  # type: ignore[operator]  # sum of squares in FP16 range
+            match.append(m / (m.square().sum(dim=1, keepdim=True) + 1e-4).sqrt())
         return [*match, *ctx]
 
     def _upsample(self, flow: Flow, logits: Tensor) -> Flow:
@@ -351,7 +373,8 @@ class LRFlow(nn.Module):
             term = torch.cat([wi * vec[:, :1], wi * vec[:, 1:]], dim=1)
             out = term if out is None else out + term
         assert out is not None
-        return Flow(
+        # at a motion edge a vector may come from a neighbour with a far different flow
+        return _split(
             _up_nearest(flow.base * FLOW_STRIDE, FLOW_STRIDE),
             F.pixel_shuffle(out * FLOW_STRIDE, FLOW_STRIDE),
         )
@@ -384,7 +407,7 @@ class LRFlow(nn.Module):
         log_err, occ = reliability.chunk(2, dim=1)
         xx, yy = _pixel_grid(coarse)
         h, w = coarse.shape[-2:]
-        px, py = flow.base.long().chunk(2, dim=1)
+        px, py = flow.base.int().chunk(2, dim=1)
         px, py = xx + px, yy + py
         outside = (px < 0) | (px > w - 1) | (py < 0) | (py > h - 1)
         cues = torch.cat(
@@ -392,7 +415,7 @@ class LRFlow(nn.Module):
                 quality,
                 torch.tanh(log_err * 0.25),
                 torch.sigmoid(occ),
-                outside.to(quality.dtype),
+                torch.where(outside, quality.new_ones(()), quality.new_zeros(())),
             ],
             dim=1,
         )
@@ -475,10 +498,11 @@ class FastChannelAttention(nn.Module):
         b, n, c = x.shape
         qkv = self.qkv(x).view(b, n, 3, self.nh, c // self.nh).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
-        # normalize() ignores this factor; it keeps the sum of squares in FP16 range
-        inv_n = n**-0.5
-        q = F.normalize(q.transpose(-2, -1) * inv_n, dim=-1, eps=1e-4)
-        k = F.normalize(k.transpose(-2, -1) * inv_n, dim=-1, eps=1e-4)
+        # normalize() cancels this factor. In FP16 it keeps both the squares and their
+        # sum over the whole frame in range, up to 1080p at 4x. It is a constant because
+        # one derived from the shape stays FP32 when a graph is converted to FP16.
+        q = F.normalize(q.transpose(-2, -1) / 32, dim=-1, eps=1e-4)
+        k = F.normalize(k.transpose(-2, -1) / 32, dim=-1, eps=1e-4)
         attn = F.softmax((q @ k.transpose(-2, -1)) * self.temp, dim=-1)
         x = (attn @ v.transpose(-2, -1)).permute(0, 3, 1, 2).reshape(b, n, c)
         return self.proj(x)
@@ -748,6 +772,11 @@ class TFDATv3(nn.Module):
       ``RecurrentState``. Needs HR for every output frame.
 
     The weights are the same, so a model trained one way runs the other way.
+
+    ``encoder_groups`` moves that many of the ``num_groups`` trunk groups in front of
+    the recurrence. Every frame then arrives cleaner at the cell and the fusion, but a
+    window pays for them on all of its frames. ``train_lookahead`` ([least, most]) and
+    ``grad_frames`` make window training resemble a stream, see ``_stream_like``.
     """
 
     def __init__(
@@ -761,6 +790,7 @@ class TFDATv3(nn.Module):
         embed_dim: int = 120,
         num_groups: int = 4,
         depth_per_group: int = 3,
+        encoder_groups: int = 0,
         prop_depth: int = 1,
         state_ch: int | None = None,
         num_heads: int = 4,
@@ -772,6 +802,8 @@ class TFDATv3(nn.Module):
         mid_dim: int = 64,
         upsampler_type: SampleMods3 = "pixelshuffle",
         hr_refine_blocks: int = 0,
+        train_lookahead: Sequence[int] | None = None,
+        grad_frames: int = 4,
         train_flow: bool = True,
         flow_aux_weight: float = 0.1,
         flow_aux_smooth_weight: float = 0.1,
@@ -785,6 +817,20 @@ class TFDATv3(nn.Module):
             raise ValueError(f"output must be 'center' or 'sequence', got {output!r}")
         if lookahead < 0:
             raise ValueError(f"lookahead must be >= 0, got {lookahead}")
+        if not 0 <= encoder_groups < num_groups:
+            raise ValueError("encoder_groups must be at least 0 and below num_groups")
+        if train_lookahead is not None and not (
+            len(train_lookahead) == 2
+            and 0 <= train_lookahead[0] <= train_lookahead[1] <= clip_size // 2
+        ):
+            raise ValueError(
+                "train_lookahead must be [least, most], with most <= clip_size // 2"
+            )
+        if grad_frames < 1:
+            raise ValueError("grad_frames must be at least 1")
+        self.encoder_groups = encoder_groups
+        self.train_lookahead = tuple(train_lookahead) if train_lookahead else None
+        self.grad_frames = grad_frames
         pattern = group_block_pattern or ["spatial", "channel"]
         self.clip_size = clip_size
         self.output = output
@@ -1004,7 +1050,8 @@ class TFDATv3(nn.Module):
         return self.cell(x, None if state is None else self._donor(state, *flow))
 
     def _reconstruct(self, x: Tensor, frame: Tensor) -> Tensor:
-        out = self.upsampler(self.conv_after(self.groups(x)) + x)
+        trunk = self.groups[self.encoder_groups :]
+        out = self.upsampler(self.conv_after(trunk(x)) + x)
         if self.res_connect:
             if self.upscale > 1:
                 frame = F.interpolate(
@@ -1027,13 +1074,15 @@ class TFDATv3(nn.Module):
         cut: Tensor | None = None,
         exact_flow: Tensor | None = None,
         use_checkpoint: bool = False,
+        reconstruct: bool = True,
     ) -> tuple[Tensor, Tensor | None]:
         """Restore frames ``first`` to ``first + n_out - 1`` of padded ``x`` (B, T, ...).
 
         With ``h0``, frame 0 is the frame that state belongs to; it only serves as
         the source of the first warp. Returns the outputs, frame by frame along the
         batch (n_out*B, ...), and, with ``need_state``, the past chain's state of the
-        last output frame.
+        last output frame. ``reconstruct=False`` only advances the state: the outputs
+        stay empty and there are no flow losses.
         """
         # int(): batch and frame counts are structure, not values an ONNX trace may
         # carry along; only height and width are ever dynamic
@@ -1049,7 +1098,10 @@ class TFDATv3(nn.Module):
         # Everything that doesn't depend on a state runs batched over frames.
         skip = 1 if anchor else 0
         images = _unshuffle(_merge_time(x[:, skip:]), self.unshuffle)
-        feats = _split_time(self.conv_first(images), b)
+        feats = self.conv_first(images)
+        if self.encoder_groups:
+            feats = call(self.groups[: self.encoder_groups], feats)
+        feats = _split_time(feats, b)
 
         def feat(t: int) -> Tensor:
             return feats[:, t - skip]
@@ -1066,7 +1118,7 @@ class TFDATv3(nn.Module):
                 [_merge_time(f[:, source]) for f in pyramid],
                 [_merge_time(f[:, target]) for f in pyramid],
             )
-            if self.training and self.train_flow:
+            if self.training and self.train_flow and reconstruct:
                 closed = torch.zeros((b, t_all), dtype=torch.bool, device=x.device)
                 for mask in (reset, cut):
                     closed = closed if mask is None else closed | mask.bool()
@@ -1110,6 +1162,9 @@ class TFDATv3(nn.Module):
             for (t, _, store), state in zip(steps, new.split(b), strict=True):
                 store[t] = state
 
+        if not reconstruct:
+            return x.new_zeros(0), h.get(last)
+
         # Fuse and reconstruct all output frames as one batch.
         frames = range(first, last + 1)
         fused = torch.cat([feat(t) for t in frames])
@@ -1150,8 +1205,36 @@ class TFDATv3(nn.Module):
     def forward_center(self, x: Tensor) -> Tensor:
         """The restored centre frame of (B, T, 3, H, W), T odd."""
         h, w = x.shape[-2:]
-        out, _ = self._run(self.pad(x), int(x.shape[1]) // 2, 1)
+        mid = int(x.shape[1]) // 2
+        x = self.pad(x)
+        if self.training and self.train_lookahead is not None:
+            out = self._stream_like(x, mid, *self.train_lookahead)
+        else:
+            out, _ = self._run(x, mid, 1)
         return self._crop(out, h, w)
+
+    def _stream_like(self, x: Tensor, mid: int, least: int, most: int) -> Tensor:
+        """Restore frame ``mid`` the way a stream would: with a long past, and a
+        look-ahead of ``least`` to ``most`` frames, drawn for every sample.
+
+        A plain window always sees as far ahead as back, and never a state more than
+        half a window old. Only the last ``grad_frames`` past frames get gradients.
+        """
+        b = x.shape[0]
+        x = x[:, : mid + most + 1]
+        # A scene that starts right behind the look-ahead hides the frames after it.
+        # The sizes stay the same, so this works in a recorded CUDA graph too.
+        ahead = torch.randint(least, most + 1, (b, 1), device=x.device)
+        reset = torch.arange(x.shape[1], device=x.device)[None] == mid + ahead + 1
+        start = mid - self.grad_frames
+        state = None
+        if start > 0:
+            with torch.no_grad():
+                _, state = self._run(
+                    x[:, :start], start - 1, 1, need_state=True, reconstruct=False
+                )
+            x, reset, mid = x[:, start - 1 :], reset[:, start - 1 :], mid - start + 1
+        return self._run(x, mid, 1, h0=state, reset=reset)[0]
 
     def forward_stream(
         self, frames: Tensor, h: Tensor, lookahead: int
@@ -1286,6 +1369,7 @@ def tfdatv3(
     embed_dim: int = 120,
     num_groups: int = 4,
     depth_per_group: int = 3,
+    encoder_groups: int = 0,
     prop_depth: int = 1,
     state_ch: int | None = None,
     num_heads: int = 4,
@@ -1297,6 +1381,8 @@ def tfdatv3(
     mid_dim: int = 64,
     upsampler_type: SampleMods3 = "pixelshuffle",
     hr_refine_blocks: int = 0,
+    train_lookahead: list[int] | None = None,
+    grad_frames: int = 4,
     train_flow: bool = True,
     flow_aux_weight: float = 0.1,
     flow_aux_smooth_weight: float = 0.1,
@@ -1313,6 +1399,7 @@ def tfdatv3(
         embed_dim=embed_dim,
         num_groups=num_groups,
         depth_per_group=depth_per_group,
+        encoder_groups=encoder_groups,
         prop_depth=prop_depth,
         state_ch=state_ch,
         num_heads=num_heads,
@@ -1324,6 +1411,8 @@ def tfdatv3(
         mid_dim=mid_dim,
         upsampler_type=upsampler_type,
         hr_refine_blocks=hr_refine_blocks,
+        train_lookahead=train_lookahead,
+        grad_frames=grad_frames,
         train_flow=train_flow,
         flow_aux_weight=flow_aux_weight,
         flow_aux_smooth_weight=flow_aux_smooth_weight,

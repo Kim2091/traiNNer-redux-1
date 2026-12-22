@@ -9,9 +9,12 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
+from traiNNer.archs import tfdatv2_arch, tfdatv3_arch
+from traiNNer.archs.arch_info import REQUIRE_32_HW
 from traiNNer.archs.tfdatv2_arch import tfdatv2
 from traiNNer.archs.tfdatv3_arch import (
     Flow,
+    FlowOutput,
     LRFlow,
     RecurrentState,
     TFDATv3,
@@ -264,10 +267,11 @@ def test_window_onnx(tmp_path: Path, scale: int) -> None:
     onnx = pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")
     net = make(scale=scale)
+    size = net.align  # the smallest: convert_to_onnx.py traces dynamic sizes at 32
     path = str(tmp_path / "window.onnx")
     axes = {2: "height", 3: "width"}
     torch.onnx.export(
-        net, (clip(5).flatten(1, 2),), path, dynamo=False, opset_version=17,
+        net, (clip(5, size, size).flatten(1, 2),), path, dynamo=False, opset_version=17,
         input_names=["input"], output_names=["output"],
         dynamic_axes={"input": axes, "output": axes},
     )  # fmt: skip
@@ -275,6 +279,12 @@ def test_window_onnx(tmp_path: Path, scale: int) -> None:
     assert {n.op_type for n in model.graph.node} <= DIRECTML_OPS
     channels = model.graph.output[0].type.tensor_type.shape.dim[1]
     assert channels.dim_value == 3  # Vapourkit refuses an unresolved channel count
+    # A size turned into a float stays FP32 when the graph is converted to FP16, and
+    # the conversion then fails.
+    assert not [
+        n.name for n in model.graph.node
+        if n.op_type == "Cast" and n.attribute[0].i == onnx.TensorProto.FLOAT
+    ]  # fmt: skip
     session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     for h, w in ((64, 96), (96, 160)):
         x = clip(5, h, w).flatten(1, 2)
@@ -283,13 +293,112 @@ def test_window_onnx(tmp_path: Path, scale: int) -> None:
             np.testing.assert_allclose(got, net(x).numpy(), atol=2e-4)
 
 
-def load_exporter() -> Any:
-    path = Path(__file__).resolve().parents[2] / "scripts/onnx/export_tfdatv3_stream.py"
-    spec = importlib.util.spec_from_file_location("export_tfdatv3_stream", path)
+@pytest.mark.parametrize("ahead", [1, 2])
+def test_stream_like_training_matches_a_shorter_window(ahead: int) -> None:
+    """Hiding the frames behind the look-ahead equals not having them, and splitting
+    off the past without gradients changes nothing but the gradients."""
+    net = make(
+        clip_size=9, train_flow=False, train_lookahead=[ahead, ahead], grad_frames=2
+    ).train()
+    x = clip(9, b=2)
+    want, _ = net._run(x[:, : 4 + ahead + 1], 4, 1)  # noqa: SLF001
+    got = net(x)
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=0)
+    x.requires_grad_()
+    net(x).sum().backward()
+    assert x.grad is not None
+    used = x.grad.abs().amax((0, 2, 3, 4)) > 0
+    # frames 2 and 3 with gradients, and frame 1 as the picture their flow starts from
+    assert used.tolist() == [1 <= t <= 4 + ahead for t in range(9)]
+
+
+def test_encoder_groups_keep_the_weights_and_the_stream() -> None:
+    plain = make(num_groups=2)
+    net = make(num_groups=2, encoder_groups=1)
+    assert net.state_dict().keys() == plain.state_dict().keys()
+    x = clip(6)
+    whole, _ = net.forward_sequence(x, n_out=4)
+    zero = torch.zeros(1, net.state_ch + 1, *x.shape[-2:])
+    first, state = net.forward_stream(torch.cat([x[:, :1], x[:, :4]], 1), zero, 2)
+    second, _ = net.forward_stream(x[:, 1:6], state, 2)
+    torch.testing.assert_close(second, whole[:, 2:4], atol=1e-5, rtol=0)
+    assert first.shape == second.shape
+
+
+def test_upsampled_flow_keeps_a_small_remainder() -> None:
+    """At a sharp motion edge too, where a pixel can take its neighbour's flow."""
+    net = LRFlow().eval()
+    net.up_mask.weight.data.normal_(std=0.1)
+    base = torch.zeros(1, 2, 12, 12)
+    base[:, 0, :, 6:] = 10
+    flow = Flow(base, torch.zeros_like(base))
+    up = net._upsample(flow, net.up_mask(torch.randn(1, 48, 12, 12)))  # noqa: SLF001
+    assert up.res.abs().max() <= 0.5
+    assert up.total()[:, 0].max() > 30
+
+
+def test_lookups_run_one_by_one_without_gradients() -> None:
+    """All frame pairs at once would need gigabytes for one tensor at 1080p."""
+    sizes: list[int] = []
+    lookup = tfdatv3_arch._lookup  # noqa: SLF001
+
+    def spy(x: Tensor, ix: Tensor, iy: Tensor) -> Tensor:
+        sizes.append(x.shape[0])
+        return lookup(x, ix, iy)
+
+    net, x = make(), clip(5)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tfdatv3_arch, "_lookup", spy)
+        with torch.no_grad():
+            alone = net(x)
+        assert set(sizes) == {1}
+        batched = net(x)
+    assert max(sizes) > 1
+    torch.testing.assert_close(alone, batched, atol=1e-5, rtol=0)
+
+
+def test_channel_attention_matches_tfdatv2() -> None:
+    old = tfdatv2_arch.FastChannelAttention(32, 4)
+    new = tfdatv3_arch.FastChannelAttention(32, 4)
+    new.load_state_dict(old.state_dict())
+    x = torch.randn(2, 24 * 40, 32)
+    torch.testing.assert_close(new(x, 24, 40), old(x, 24, 40), atol=1e-5, rtol=1e-5)
+
+
+def test_coarse_flow_loss_prefers_the_larger_side_of_a_motion_edge() -> None:
+    """One coarse vector over two motions must learn one of them, not their mean."""
+    trainer = load_script("training/train_lrflow.py")
+    true = torch.zeros(1, 2, 16, 16)
+    true[:, 0, :, 10:] = 16  # 10 columns stand still, 6 move by 16 pixels
+    ones = torch.ones(1, 1, 16, 16)
+
+    def loss(vector: float) -> float:
+        level = torch.zeros(1, 2, 1, 1)
+        level[:, 0] = vector / 16
+        flow = Flow(true, torch.zeros_like(true))
+        out = FlowOutput(
+            flow, torch.zeros(1, 1, 4, 4), torch.zeros(1, 2, 4, 4), [(level, 16)]
+        )
+        return float(
+            trainer.flow_loss(out, true, ones, ones, ones.expand(1, 3, -1, -1))[0]
+        )
+
+    mean = 16 * 6 / 16
+    assert loss(0) < loss(mean) < loss(16)
+
+
+def load_script(name: str) -> Any:
+    path = Path(__file__).resolve().parents[2] / "scripts" / name
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
-    export = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(export)
-    return export
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_converter_traces_at_a_size_the_network_needs_no_padding_for() -> None:
+    assert "tfdatv3" in REQUIRE_32_HW
+    assert all(32 % make(scale=scale).align == 0 for scale in (1, 2, 4))
 
 
 def test_fixed_size_onnx_slices_no_single_pixel(tmp_path: Path) -> None:
@@ -297,7 +406,9 @@ def test_fixed_size_onnx_slices_no_single_pixel(tmp_path: Path) -> None:
     ("The parameter is incorrect"), though ONNX Runtime's CPU runs it."""
     onnx = pytest.importorskip("onnx")
     file = tmp_path / "stream.onnx"
-    load_exporter().export_stream(make(scale=2), file, size=(64, 96))
+    load_script("onnx/export_tfdatv3_stream.py").export_stream(
+        make(scale=2), file, size=(64, 96)
+    )
     model = onnx.shape_inference.infer_shapes(onnx.load(str(file)), data_prop=True)
     shapes = {
         v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
@@ -315,7 +426,7 @@ def test_stream_onnx(tmp_path: Path) -> None:
     first one's state."""
     onnx = pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")
-    export = load_exporter()
+    export = load_script("onnx/export_tfdatv3_stream.py")
     net = make(scale=2)
     file = tmp_path / "stream.onnx"
     export.export_stream(net, file, frames=2, lookahead=1)
