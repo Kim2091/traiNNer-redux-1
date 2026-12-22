@@ -18,12 +18,14 @@ What the labels are:
 - For ``--exact`` of the pairs, exact flow instead: a still under a random camera
   move, with a second picture cut out and moving on its own path.
 
-To start TFDATv3 from the result, merge it with a TFDATv2 or TFDATv3 checkpoint:
+To start TFDATv3 from the result, make a checkpoint out of it:
 
-    python scripts/training/train_lrflow.py --merge lrflow.safetensors --base v2.pth --out v3_init.safetensors
+    python scripts/training/train_lrflow.py --merge lrflow.safetensors --out v3_init.safetensors
 
 and set ``pretrain_network_g`` to it with ``strict_load_g: false`` and, in
-``network_g``, ``train_flow: false``.
+``network_g``, ``train_flow: false``. ``--base`` adds the other weights of a TFDATv3
+checkpoint, or of a TFDATv2 one if ``network_g`` has TFDATv2's trunk (``blocks: fdat``
+and ``full_size_path: false``).
 """
 
 from __future__ import annotations
@@ -456,6 +458,11 @@ def merge(flow_path: Path, base_path: Path | None, out: Path) -> None:
             if key in state:
                 state = state[key]  # type: ignore[assignment]
                 break
+        if any(k.startswith("temporal_fusion.") for k in state):
+            print(
+                "The base is a TFDATv2 model. Only TFDATv2's trunk can use it: set "
+                "blocks: fdat and full_size_path: false in network_g."
+            )
         old = ("flow_net.", "temporal_fusion.", "align_refine.")
         state = {k: v for k, v in state.items() if not k.startswith(old)}
     state |= {f"flow_net.{k}": v for k, v in load_file(str(flow_path)).items()}

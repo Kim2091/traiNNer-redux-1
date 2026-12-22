@@ -2383,8 +2383,10 @@ clip_size: 5
 output: center
 lookahead: 2
 embed_dim: 120
+blocks: lean
+full_size_path: true
 num_groups: 4
-depth_per_group: 3
+depth_per_group: ~
 encoder_groups: 0
 prop_depth: 1
 state_ch: ~
@@ -2396,7 +2398,7 @@ local_kernel: 7
 ffn_expansion_ratio: 2.0
 aim_reduction_ratio: 8
 group_block_pattern: ~
-drop_path_rate: 0.1
+drop_path_rate: 0.0
 mid_dim: 64
 upsampler_type: pixelshuffle
 hr_refine_blocks: 1
