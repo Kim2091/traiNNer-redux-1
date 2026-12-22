@@ -13,9 +13,13 @@ from traiNNer.archs import tfdatv2_arch, tfdatv3_arch
 from traiNNer.archs.arch_info import REQUIRE_32_HW
 from traiNNer.archs.tfdatv2_arch import tfdatv2
 from traiNNer.archs.tfdatv3_arch import (
+    MEMORY_KEEP,
+    N_CUES,
+    Donor,
     Flow,
     FlowOutput,
     LRFlow,
+    PixelMemory,
     RecurrentState,
     TFDATv3,
     _split,
@@ -41,6 +45,10 @@ def make(seed: int = 0, **kwargs: Any) -> TFDATv3:
     with torch.no_grad():
         for m in (net.fuse.proj, net.fuse.cue_bias, net.cell.fuse.cue_bias):
             m.weight.normal_(std=0.3)
+        if net.cell.memory is not None:
+            net.cell.memory.gate[-2].weight.normal_(std=0.3)  # type: ignore[union-attr]
+        if net.detail is not None:
+            net.detail.body[-1].weight.normal_(std=0.1)  # type: ignore[union-attr]
         for level in net.flow_net.levels:
             level.head.weight.normal_(std=0.05)  # type: ignore[union-attr]
         net.flow_net.up_mask.weight.normal_(std=0.1)
@@ -212,13 +220,34 @@ def test_state_stays_bounded_over_a_long_stream() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_whole_network_in_half_precision(dtype: torch.dtype) -> None:
-    """Every weight and activation cast, as an exported graph's converter does."""
+    """Every weight and activation cast, as an exported graph's converter does.
+
+    The accuracy is measured with the motion of the full-precision run: an untrained
+    network's matches are close calls, which any rounding decides differently.
+    """
     net, x = make(), clip(5)
+    half = make().to(dtype)
+    found: list[FlowOutput] = []
+    estimate = net.flow_net.estimate
+
+    def record(*args: Any, **kwargs: Any) -> FlowOutput:
+        found.append(estimate(*args, **kwargs))
+        return found[-1]
+
+    def replay(*_: Any, **__: Any) -> FlowOutput:
+        flow = Flow(*(f.to(dtype) for f in found[0].flow))
+        return FlowOutput(
+            flow, found[0].cues.to(dtype), found[0].reliability.to(dtype), []
+        )
+
     with torch.no_grad():
-        full = net(x)
-        half = make().to(dtype)(x.to(dtype)).float()
-    assert half.isfinite().all()
-    assert (half - full).abs().mean() < 0.01
+        assert half(x.to(dtype)).isfinite().all()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(net.flow_net, "estimate", record)
+            patch.setattr(half.flow_net, "estimate", replay)
+            full, low = net(x), half(x.to(dtype)).float()
+    assert len(found) == 1
+    assert (low - full).abs().mean() < 0.01 * full.abs().mean()
 
 
 def test_matching_finds_a_shift() -> None:
@@ -266,14 +295,120 @@ def test_frozen_flow() -> None:
     assert all(p.grad is None for p in net.flow_net.parameters())
 
 
+def largest_cubic_gain() -> float:
+    """How much one cubic lookup can amplify a pattern, over all sub-pixel offsets."""
+    a, t = -0.75, torch.linspace(0, 1, 201, dtype=torch.float64)[:, None]
+    freq = torch.linspace(0, torch.pi, 401, dtype=torch.float64)[None]
+    u = 1 - t
+    w0, w3 = a * t * u * u, a * u * t * t
+    w1 = ((a + 2) * t - (a + 3)) * t * t + 1
+    weights = (w0, w1, 1 - w0 - w1 - w3, w3)
+    total = sum(w * torch.exp(1j * freq * (i - 1)) for i, w in enumerate(weights))
+    assert isinstance(total, Tensor)
+    return total.abs().max().item()
+
+
+def test_memory_cannot_grow_even_when_the_gate_keeps_everything() -> None:
+    assert MEMORY_KEEP * largest_cubic_gain() ** 2 < 0.96
+    torch.manual_seed(0)
+    memory = PixelMemory(3, 8)
+    memory.init_weights()
+    last = memory.gate[-2]
+    assert isinstance(last, torch.nn.Conv2d) and last.bias is not None
+    torch.nn.init.constant_(last.bias, 100.0)
+    new = torch.rand(1, 8, 48, 48)
+    state, cues, valid = new, torch.zeros(1, N_CUES, 48, 48), torch.ones(1, 1, 1, 1)
+    with torch.no_grad():
+        for step in range(300):  # half a pixel to and fro amplifies the most
+            shift = torch.full((1, 2, 48, 48), 0.5 if step % 2 else -0.5)
+            moved = warp_sharp(state, _split(torch.zeros_like(shift), shift))
+            state = memory(new, Donor(moved, cues, valid, moved, cues))
+    assert state.abs().max() < 2 * new.abs().max()
+
+
+def test_memory_without_a_state_is_the_current_frame() -> None:
+    memory = make().cell.memory
+    assert memory is not None
+    new, old = torch.rand(2, 8, 16, 16), torch.rand(2, 8, 16, 16)
+    cues = torch.zeros(2, N_CUES, 16, 16)
+    none = Donor(old, cues, torch.zeros(2, 1, 1, 1), old, cues)
+    torch.testing.assert_close(memory(new, none), new, rtol=0, atol=0)
+    torch.testing.assert_close(memory(new, None), new, rtol=0, atol=0)
+
+
+def test_detail_stage_sees_memory_and_neighbouring_frames() -> None:
+    """Each source on its own changes the output, pixel by pixel."""
+    stage = make().detail
+    assert stage is not None
+    torch.manual_seed(1)
+    state_ch = tfdatv3(scale=1, clip_size=5, **SMALL).state_ch
+    frame, moved = torch.rand(1, 3, 16, 16), torch.rand(1, 3, 16, 16)
+    pixels, cues = torch.rand(1, state_ch, 16, 16), torch.rand(1, N_CUES, 16, 16)
+
+    def run(pixels: Tensor, moved: Tensor, valid: float = 1.0) -> Tensor:
+        donor = Donor(pixels, cues, torch.full((1, 1, 1, 1), valid), pixels, cues)
+        return stage(frame, frame, [(donor, moved)])
+
+    with torch.no_grad():
+        plain = run(pixels, moved)
+        for channel in range(state_ch):
+            other = pixels.clone()
+            other[:, channel] += 1
+            assert (run(other, moved) - plain).abs().max() > 1e-4
+        assert (run(pixels, moved + 1) - plain).abs().max() > 1e-4
+        alone = stage(frame, frame, [])
+        torch.testing.assert_close(run(pixels, moved, 0.0), alone, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_new_parts_start_as_no_change(scale: int) -> None:
+    """A checkpoint without memory, detail stage, refinement block and large filters
+    gives the same picture in a network that has them."""
+    old = make(
+        scale=scale, memory_ch=0, detail_ch=0, local_kernel=3, hr_refine_blocks=0
+    )
+    with torch.no_grad():
+        old.hr_refine[-1].weight.normal_(std=0.05)  # type: ignore[union-attr]
+    net = tfdatv3(scale=scale, clip_size=5, **SMALL).eval()
+    assert net.cell.memory is not None and net.detail is not None
+    result = net.load_state_dict(net.map_state_dict(old.state_dict()), strict=False)
+    assert not result.unexpected_keys
+    new_parts = ("cell.memory.", "detail.", "hr_refine.2.")
+    assert all(k.startswith(new_parts) for k in result.missing_keys)
+    x = clip(5)
+    with torch.no_grad():
+        assert_same(net(x), old(x))
+
+
+def test_all_new_parts_learn() -> None:
+    net = make(train_flow=False).train()
+    net(clip(5)).square().mean().backward()
+    for part in (net.cell.memory, net.detail):
+        assert part is not None
+        for name, weight in part.named_parameters():
+            assert weight.grad is not None and weight.grad.abs().max() > 0, name
+
+
+def test_memory_needs_the_detail_stage() -> None:
+    with pytest.raises(ValueError, match="detail_ch"):
+        tfdatv3(scale=1, detail_ch=0, **SMALL)
+    with pytest.raises(ValueError, match="odd"):
+        tfdatv3(scale=1, local_kernel=6, **SMALL)
+
+
 def test_loads_the_shared_part_of_tfdatv2() -> None:
     v2 = tfdatv2(scale=1, clip_size=5, **SMALL)
     net = tfdatv3(scale=1, clip_size=5, **SMALL)
     mapped = net.map_state_dict(v2.state_dict())
     result = net.load_state_dict(mapped, strict=False)
     assert not result.unexpected_keys
-    new_parts = ("cell.", "fuse.", "flow_net.")
+    new_parts = ("cell.", "fuse.", "flow_net.", "detail.", "hr_refine.2.")
     assert all(k.startswith(new_parts) for k in result.missing_keys)
+    # the larger local filters start with v2's in the middle
+    name = "groups.0.blocks.0.conv.0.weight"
+    wide, small = net.state_dict()[name], v2.state_dict()[name]
+    torch.testing.assert_close(wide[..., 2:5, 2:5], small)
+    torch.testing.assert_close(wide.abs().sum(), small.abs().sum())
     name = "groups.0.conv.weight"
     torch.testing.assert_close(net.state_dict()[name], v2.state_dict()[name])
 

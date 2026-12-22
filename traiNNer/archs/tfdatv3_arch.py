@@ -6,10 +6,16 @@ weights, and the heavy FDAT trunk runs once per output frame::
     h[t] = cell(s[t], warp(h[t-1]))                     past chain, causal
     b[t] = cell(s[t], warp(b[t+1]))                     future chain, same weights
     y[t] = trunk(fuse(s[t]; warp(h[t-1]), warp(b[t+1])))
+    out[t] = y[t] + detail(x[t], y[t]; warp(h, x at t-1), warp(b, x at t+1))
 
-``s`` are per-frame features. Both chains use the same state format, so one
-network covers a centred window (TFDATv2's contract), a whole clip, and a stream
-that carries ``h`` and reads a few frames ahead.
+``s`` are per-frame features, ``x`` the frames. Both chains use the same state
+format, so one network covers a centred window (TFDATv2's contract), a whole clip,
+and a stream that carries ``h`` and reads a few frames ahead.
+
+The trunk sees blocks of up to 4x4 pixels, which is too coarse to line up small
+details. So the state also holds a few channels that are never packed into blocks
+(``PixelMemory``), and ``DetailStage`` reads them, and the neighbouring frames,
+pixel by pixel.
 
 Everything here is meant to survive a blanket FP32 -> BF16/FP16 conversion of the
 exported graph: absolute coordinates are integers, and flow is always kept as an
@@ -43,6 +49,9 @@ from traiNNer.utils.registry import ARCH_REGISTRY
 
 FLOW_STRIDE = 4  # LRFlow's finest level, in LR pixels
 N_CUES = 4
+# Cubic sampling can amplify a pattern by up to 6% per step. With this much carried over
+# at most, a pixel memory can't grow over a long stream (0.9 * 1.06 < 1).
+MEMORY_KEEP = 0.9
 
 
 # --- sampling -----------------------------------------------------------------
@@ -616,6 +625,7 @@ class SimplifiedDATBlock(nn.Module):
         block_type: str,
         drop_path: float,
         shift: bool,
+        local_kernel: int = 3,
     ) -> None:
         super().__init__()
         self.spatial = block_type == "spatial"
@@ -626,7 +636,10 @@ class SimplifiedDATBlock(nn.Module):
             else FastChannelAttention(dim, num_heads)
         )
         self.conv = nn.Sequential(
-            nn.Conv2d(dim, dim, 3, 1, 1, groups=dim, bias=False), nn.GELU()
+            nn.Conv2d(
+                dim, dim, local_kernel, 1, local_kernel // 2, groups=dim, bias=False
+            ),
+            nn.GELU(),
         )
         self.inter = SimplifiedAIM(dim, aim_ratio)
         self.dp = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
@@ -653,6 +666,7 @@ class SimplifiedResidualGroup(nn.Module):
         aim_ratio: int,
         pattern: Sequence[str],
         drop_path: Sequence[float],
+        local_kernel: int = 3,
     ) -> None:
         super().__init__()
         blocks = []
@@ -663,7 +677,15 @@ class SimplifiedResidualGroup(nn.Module):
             n_spatial += kind == "spatial"
             blocks.append(
                 SimplifiedDATBlock(
-                    dim, num_heads, window_size, ffn_ratio, aim_ratio, kind, dp, shift
+                    dim,
+                    num_heads,
+                    window_size,
+                    ffn_ratio,
+                    aim_ratio,
+                    kind,
+                    dp,
+                    shift,
+                    local_kernel,
                 )
             )
         self.blocks = nn.ModuleList(blocks)
@@ -693,6 +715,8 @@ class Donor(NamedTuple):
     tokens: Tensor  # (B, state tokens, h, w)
     cues: Tensor  # (B, N_CUES, h, w)
     valid: Tensor  # (B, 1, 1, 1): 1, or 0 for "no state"
+    pixels: Tensor  # (B, state channels, H, W): the same at LR size, memory last
+    pixel_cues: Tensor  # (B, N_CUES, H, W)
 
 
 class DonorFusion(nn.Module):
@@ -764,18 +788,74 @@ class DonorFusion(nn.Module):
         return x + self.proj(out.reshape(b, c, h, w))
 
 
+def _healthy_init(module: nn.Module) -> None:
+    """The network's usual small start (std 0.02) leaves narrow full-size layers almost
+    without signal for hundreds of steps."""
+    for m in module.modules():
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, a=0.2)
+            nn.init.zeros_(m.bias)  # type: ignore[arg-type]
+
+
+class PixelMemory(nn.Module):
+    """Picture-like channels that travel from frame to frame at LR size.
+
+    Per pixel, a gate mixes what arrives with what the current frame shows. Nothing
+    encodes them again on the way, so a detail that only one frame shows clearly is
+    still there several frames later.
+    """
+
+    def __init__(self, in_ch: int, ch: int) -> None:
+        super().__init__()
+        self.ch = ch
+        self.encode = nn.Conv2d(in_ch, ch, 3, 1, 1)
+        self.gate = nn.Sequential(
+            nn.Conv2d(2 * ch + 1 + N_CUES, 16, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(16, ch, 3, 1, 1),
+            nn.Sigmoid(),
+        )
+
+    def init_weights(self) -> None:
+        _healthy_init(self)
+        with torch.no_grad():  # the first channels start as the picture itself
+            for i in range(min(self.ch, self.encode.in_channels)):
+                self.encode.weight[i].zero_()
+                self.encode.weight[i, i, 1, 1] = 1
+        nn.init.zeros_(self.gate[-2].weight)  # type: ignore[arg-type]
+
+    def forward(self, new: Tensor, donor: Donor | None) -> Tensor:
+        """``new``: the current frame through ``encode``."""
+        if donor is None:
+            return new
+        old = donor.pixels[:, -self.ch :]
+        change = old - new
+        # |change| from the ops the rest of the graph uses, known to run on DirectML
+        size = torch.maximum(old, new) - torch.minimum(old, new)
+        size = size.sum(dim=1, keepdim=True) * (1 / self.ch)
+        keep = self.gate(torch.cat([old, new, size, donor.pixel_cues], dim=1))
+        return new + keep * (donor.valid * MEMORY_KEEP) * change
+
+
 class PropagationCell(nn.Module):
     """One recurrent step: read the aligned neighbour state, process, write a state.
 
     The new state is a projection of normalised features, so its size is bounded by
     the weights and can't grow over a long stream. It is stored at LR resolution
     (pixel-shuffled), because warping unshuffled features can't express a motion
-    smaller than one unshuffle block. Its last channel is 1: an all-zero state
-    therefore means "no state", which is how streams start and reset.
+    smaller than one unshuffle block. Behind it follow the pixel memory's channels. The
+    last channel is 1: an all-zero state therefore means "no state", which is how
+    streams start and reset.
     """
 
     def __init__(
-        self, dim: int, state_ch: int, unshuffle: int, body: nn.Module, num_heads: int
+        self,
+        dim: int,
+        state_ch: int,
+        unshuffle: int,
+        body: nn.Module,
+        num_heads: int,
+        memory: PixelMemory | None,
     ) -> None:
         super().__init__()
         self.unshuffle = unshuffle
@@ -784,14 +864,19 @@ class PropagationCell(nn.Module):
         self.body = body
         self.norm = ChannelNorm(dim)
         self.to_state = nn.Conv2d(dim, tokens, 1)
+        self.memory = memory
 
-    def forward(self, x: Tensor, donor: Donor | None) -> Tensor:
+    def forward(self, x: Tensor, seen: Tensor | None, donor: Donor | None) -> Tensor:
+        """``seen``: the frame as ``PixelMemory.encode`` returns it, if there is one."""
         if donor is not None:
             x = self.fuse(x, [donor])
         h = self.to_state(self.norm(self.body(x)))
         if self.unshuffle > 1:
             h = F.pixel_shuffle(h, self.unshuffle)
-        return torch.cat([h, torch.ones_like(h[:, :1])], dim=1)
+        parts = [h]
+        if self.memory is not None and seen is not None:
+            parts.append(_like(self.memory(seen, donor), h))
+        return torch.cat([*parts, torch.ones_like(h[:, :1])], dim=1)
 
 
 class _HRResBlock(nn.Module):
@@ -805,6 +890,45 @@ class _HRResBlock(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         return x + self.body(x)
+
+
+class DetailStage(nn.Module):
+    """Adds small details at LR size, where neighbours line up pixel by pixel.
+
+    It compares the frame and the trunk's picture with what every neighbour brings: its
+    moved frame, state and pixel memory. All neighbours share weights and are added up,
+    so their order and number are free. Starts as "no change".
+    """
+
+    def __init__(
+        self, frame_ch: int, picture_ch: int, state_ch: int, ch: int, blocks: int = 1
+    ) -> None:
+        super().__init__()
+        self.frame_ch = frame_ch
+        seen = frame_ch + picture_ch
+        self.own = nn.Conv2d(seen, ch, 3, 1, 1)
+        self.near = nn.Conv2d(seen + state_ch + frame_ch + N_CUES, ch, 3, 1, 1)
+        self.body = nn.Sequential(
+            nn.LeakyReLU(0.2, inplace=True),
+            *[_HRResBlock(ch) for _ in range(blocks)],
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(ch, picture_ch, 3, 1, 1),
+        )
+
+    def init_weights(self) -> None:
+        _healthy_init(self)
+        nn.init.zeros_(self.body[-1].weight)  # type: ignore[arg-type]
+
+    def forward(
+        self, frame: Tensor, picture: Tensor, donors: Sequence[tuple[Donor, Tensor]]
+    ) -> Tensor:
+        """``donors``: each with the neighbouring frame, moved onto this one."""
+        seen = torch.cat([frame, picture], dim=1)
+        x = self.own(seen)
+        for donor, moved in donors:
+            brought = [seen, donor.pixels, moved - frame, donor.pixel_cues]
+            x = x + F.leaky_relu(self.near(torch.cat(brought, 1)), 0.2) * donor.valid
+        return self.body(x)
 
 
 @dataclass
@@ -838,6 +962,10 @@ class TFDATv3(nn.Module):
     the recurrence. Every frame then arrives cleaner at the cell and the fusion, but a
     window pays for them on all of its frames. ``train_lookahead`` ([least, most]) and
     ``grad_frames`` make window training resemble a stream, see ``_stream_like``.
+
+    ``memory_ch`` channels of the state are a ``PixelMemory``, and ``detail_ch`` is the
+    width of the ``DetailStage``; 0 leaves either one out. ``local_kernel`` is the size
+    of the blocks' depthwise filters (3 in TFDATv2).
     """
 
     def __init__(
@@ -854,15 +982,18 @@ class TFDATv3(nn.Module):
         encoder_groups: int = 0,
         prop_depth: int = 1,
         state_ch: int | None = None,
+        memory_ch: int = 8,
+        detail_ch: int = 32,
         num_heads: int = 4,
         window_size: int = 8,
+        local_kernel: int = 7,
         ffn_expansion_ratio: float = 2.0,
         aim_reduction_ratio: int = 8,
         group_block_pattern: list[str] | None = None,
         drop_path_rate: float = 0.1,
         mid_dim: int = 64,
         upsampler_type: SampleMods3 = "pixelshuffle",
-        hr_refine_blocks: int = 0,
+        hr_refine_blocks: int = 1,
         train_lookahead: Sequence[int] | None = None,
         grad_frames: int = 4,
         train_flow: bool = True,
@@ -889,6 +1020,10 @@ class TFDATv3(nn.Module):
             )
         if grad_frames < 1:
             raise ValueError("grad_frames must be at least 1")
+        if local_kernel % 2 == 0:
+            raise ValueError("local_kernel must be odd")
+        if memory_ch and not detail_ch:
+            raise ValueError("memory_ch needs a detail_ch above 0, which reads it")
         self.encoder_groups = encoder_groups
         self.train_lookahead = tuple(train_lookahead) if train_lookahead else None
         self.grad_frames = grad_frames
@@ -906,7 +1041,8 @@ class TFDATv3(nn.Module):
         if state_ch is None:
             # at least embed_dim values per trunk token
             state_ch = max(16, math.ceil(embed_dim / u**2 / 8) * 8)
-        self.state_ch = state_ch
+        self.token_ch = state_ch
+        self.state_ch = state_ch + memory_ch  # carried channels without the last one
 
         self.conv_first = nn.Sequential(
             nn.Conv2d(num_in_ch * u**2, embed_dim, 3, 1, 1),
@@ -923,11 +1059,17 @@ class TFDATv3(nn.Module):
                 aim_reduction_ratio,
                 pattern,
                 drop_path,
+                local_kernel,
             )
 
         # drop path stays out of the recurrence: its noise would build up over time
         self.cell = PropagationCell(
-            embed_dim, state_ch, u, group([0.0] * prop_depth * len(pattern)), num_heads
+            embed_dim,
+            state_ch,
+            u,
+            group([0.0] * prop_depth * len(pattern)),
+            num_heads,
+            PixelMemory(num_in_ch, memory_ch) if memory_ch else None,
         )
         self.fuse = DonorFusion(embed_dim, state_ch * u**2, num_heads)
 
@@ -951,7 +1093,16 @@ class TFDATv3(nn.Module):
             *[_HRResBlock(32, 2 if i else 1) for i in range(hr_refine_blocks)],
             nn.Conv2d(32, num_out_ch, 3, 1, 1),
         )
+        self.detail = (
+            DetailStage(num_in_ch, num_out_ch * scale**2, self.state_ch, detail_ch)
+            if detail_ch
+            else None
+        )
         self.apply(self._init_weights)
+        if self.cell.memory is not None:
+            self.cell.memory.init_weights()
+        if self.detail is not None:
+            self.detail.init_weights()
         nn.init.zeros_(self.fuse.proj.weight)  # starts as the single-frame network
         for fusion in (self.fuse, self.cell.fuse):
             nn.init.zeros_(fusion.cue_bias.weight)
@@ -997,6 +1148,7 @@ class TFDATv3(nn.Module):
         upsampler, HR tail). Load it with ``strict_load_g: false``."""
         own = self.state_dict()
         state_dict = self._more_refine_blocks(state_dict, own)
+        state_dict = self._wider_filters(state_dict, own)
         if "temporal_fusion.emb_center.weight" not in state_dict:
             return state_dict
         return {
@@ -1024,6 +1176,18 @@ class TFDATv3(nn.Module):
             for block in range(old, new):
                 name = f"hr_refine.{block}.body.2.{kind}"
                 out[name] = torch.zeros_like(own[name])
+        return out
+
+    @staticmethod
+    def _wider_filters(state_dict: StateDict, own: StateDict) -> StateDict:
+        """``state_dict`` with the blocks' smaller ``local_kernel`` filters padded with
+        zeros, which gives the same result."""
+        out = dict(state_dict)
+        for name, weight in state_dict.items():
+            if name.endswith(".conv.0.weight") and ".blocks." in name and name in own:
+                pad = (own[name].shape[-1] - weight.shape[-1]) // 2
+                if pad > 0:
+                    out[name] = F.pad(weight, (pad, pad, pad, pad))
         return out
 
     def set_current_iter(self, current_iter: int) -> None:
@@ -1117,12 +1281,25 @@ class TFDATv3(nn.Module):
     # -- the network
 
     def _donor(
-        self, parts: int, state: Tensor, base: Tensor, res: Tensor, cues: Tensor
-    ) -> Donor:
-        """``parts``: how many frames' states the batch holds, (parts*B, ...)."""
+        self,
+        parts: int,
+        state: Tensor,
+        flow: Sequence[Tensor],
+        frame: Tensor | None = None,
+    ) -> tuple[Donor, Tensor]:
+        """A neighbour's state, and its ``frame`` if given, moved onto this frame.
+
+        ``parts``: how many frames' states the batch holds, (parts*B, ...).
+        """
         parts = 1 if self.training else parts
-        tokens = warp_sharp(state[:, :-1], Flow(base, res), parts)
-        tokens = _unshuffle(tokens, self.unshuffle)
+        base, res, cues = flow
+        carried = state[:, :-1]
+        if frame is not None:  # in one go: a lookup costs little more for more channels
+            carried = torch.cat([carried, _like(frame, state)], dim=1)
+        moved = warp_sharp(carried, Flow(base, res), parts)
+        pixels = moved[:, : self.state_ch]
+        tokens = _unshuffle(moved[:, : self.token_ch], self.unshuffle)
+        pixel_cues = _up_nearest(cues, FLOW_STRIDE)
         scale = FLOW_STRIDE // self.unshuffle
         if scale > 1:
             cues = F.interpolate(
@@ -1130,26 +1307,41 @@ class TFDATv3(nn.Module):
             )
         # The last channel is all 1, or all 0 without a state. amax: DirectML can't
         # compile a graph that slices one pixel out, and a mean could overflow in bf16.
-        return Donor(tokens, cues, state[:, -1:].amax((2, 3), keepdim=True))
+        valid = state[:, -1:].amax((2, 3), keepdim=True)
+        donor = Donor(tokens, cues, valid, pixels, pixel_cues)
+        return donor, moved[:, self.state_ch :]
 
     def _cell(
-        self, x: Tensor, parts: int, state: Tensor | None, *flow: Tensor
+        self,
+        x: Tensor,
+        seen: Tensor | None,
+        parts: int,
+        state: Tensor | None,
+        *flow: Tensor,
     ) -> Tensor:
-        donor = None if state is None else self._donor(parts, state, *flow)
-        return self.cell(x, donor)
+        donor = None if state is None else self._donor(parts, state, flow)[0]
+        return self.cell(x, seen, donor)
 
-    def _reconstruct(self, x: Tensor, frame: Tensor) -> Tensor:
+    def _reconstruct(
+        self, x: Tensor, frame: Tensor, donors: Sequence[tuple[Donor, Tensor]] = ()
+    ) -> Tensor:
         trunk = self.groups[self.encoder_groups :]
         out = self.upsampler(self.conv_after(trunk(x)) + x)
         if self.res_connect:
+            base = frame
             if self.upscale > 1:
-                frame = F.interpolate(
+                base = F.interpolate(
                     frame,
                     scale_factor=float(self.upscale),
                     mode="bilinear",
                     align_corners=False,
                 )
-            out = out + frame
+            out = out + base
+        if self.detail is not None:
+            more = self.detail(frame, _unshuffle(out, self.upscale), donors)
+            if self.upscale > 1:
+                more = F.pixel_shuffle(more, self.upscale)
+            out = out + more
         return out + self.hr_refine(out)
 
     def _run(
@@ -1192,6 +1384,10 @@ class TFDATv3(nn.Module):
         if self.encoder_groups:
             feats = call(self.groups[: self.encoder_groups], feats)
         feats = _split_time(feats, t_all - skip)
+        seen: Tensor | None = None
+        if self.cell.memory is not None:
+            pixels = self.cell.memory.encode(_merge_time(x[:, skip:]))
+            seen = _split_time(pixels, t_all - skip)
 
         def feat(t: int) -> Tensor:
             return feats[:, t - skip]
@@ -1245,8 +1441,11 @@ class TFDATv3(nn.Module):
             steps = [c[i] for c in (chain_h, chain_b) if i < len(c)]
             states = [arriving(store.get(s), s, t) for t, s, store in steps]
             inputs = torch.cat([feat(t) for t, _, _ in steps])
+            shown = None
+            if seen is not None:
+                shown = torch.cat([seen[:, t - skip] for t, _, _ in steps])
             if all(state is None for state in states):
-                new = call(self._cell, inputs, len(steps), None)
+                new = call(self._cell, inputs, shown, len(steps), None)
             else:
                 none = any(state is None for state in states)
                 empty = x.new_zeros(empty_shape) if none else None
@@ -1254,7 +1453,7 @@ class TFDATv3(nn.Module):
                 # a chain's first frame has no flow; any will do for an empty state
                 edges = [edge.get((s, t), 0) for t, s, _ in steps]
                 flow = [torch.cat([f[e] for e in edges]) for f in flows]
-                new = call(self._cell, inputs, len(steps), donors, *flow)
+                new = call(self._cell, inputs, shown, len(steps), donors, *flow)
             advanced = _split_parts(new, len(steps)) if len(steps) > 1 else [new]
             for i_step, (t, _, store) in enumerate(steps):
                 store[t] = advanced[i_step]
@@ -1273,10 +1472,16 @@ class TFDATv3(nn.Module):
             states = [x.new_zeros(empty_shape) if s is None else s for s in states]
             edges = [edge.get((t + step, t), 0) for t in frames]
             flow = [torch.cat([f[e] for e in edges]) for f in flows]
-            donors.append(self._donor(n_out, torch.cat(states), *flow))
+            near = None
+            if self.detail is not None:
+                # a neighbour outside the clip has no state, so its picture won't count
+                there = [t + step if 0 <= t + step < t_all else t for t in frames]
+                near = torch.cat([x[:, s] for s in there])
+            donors.append(self._donor(n_out, torch.cat(states), flow, near))
         if donors:
-            fused = self.fuse(fused, donors)
-        out = call(self._reconstruct, fused, torch.cat([x[:, t] for t in frames]))
+            fused = self.fuse(fused, [donor for donor, _ in donors])
+        centre = torch.cat([x[:, t] for t in frames])
+        out = call(self._reconstruct, fused, centre, donors)
         return out, h.get(last) if need_state else None
 
     def pad(self, x: Tensor) -> Tensor:
@@ -1466,15 +1671,18 @@ def tfdatv3(
     encoder_groups: int = 0,
     prop_depth: int = 1,
     state_ch: int | None = None,
+    memory_ch: int = 8,
+    detail_ch: int = 32,
     num_heads: int = 4,
     window_size: int = 8,
+    local_kernel: int = 7,
     ffn_expansion_ratio: float = 2.0,
     aim_reduction_ratio: int = 8,
     group_block_pattern: list[str] | None = None,
     drop_path_rate: float = 0.1,
     mid_dim: int = 64,
     upsampler_type: SampleMods3 = "pixelshuffle",
-    hr_refine_blocks: int = 0,
+    hr_refine_blocks: int = 1,
     train_lookahead: list[int] | None = None,
     grad_frames: int = 4,
     train_flow: bool = True,
@@ -1496,8 +1704,11 @@ def tfdatv3(
         encoder_groups=encoder_groups,
         prop_depth=prop_depth,
         state_ch=state_ch,
+        memory_ch=memory_ch,
+        detail_ch=detail_ch,
         num_heads=num_heads,
         window_size=window_size,
+        local_kernel=local_kernel,
         ffn_expansion_ratio=ffn_expansion_ratio,
         aim_reduction_ratio=aim_reduction_ratio,
         group_block_pattern=group_block_pattern,

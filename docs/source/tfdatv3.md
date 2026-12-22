@@ -2,6 +2,11 @@
 
 TFDATv3 is a recurrent video network. A light cell runs along time in both directions and carries a state from frame to frame, and the heavy FDAT trunk runs once per restored frame. The state is moved along the motion with cubic sampling, because it is resampled at every frame: four bilinear steps would leave about a third of the fine detail, four cubic ones leave about 90%. It has its own optical flow network, LRFlow, made for degraded frames.
 
+The trunk works on blocks of 4x4 pixels at 1x and 2x2 at 2x, which is too coarse to line up small details between frames. Two parts at full LR resolution do that:
+
+- **Pixel memory:** 8 channels of the state hold a picture rather than features. For every pixel, the network decides how much of the arriving memory to keep and how much to take from the current frame. A detail that only one frame shows clearly can so be used several frames later.
+- **Detail stage:** behind the trunk, it compares the restored picture with the two neighbouring frames and their memories, all moved into place, and adds what is missing.
+
 One set of weights runs in three ways:
 
 | Mode | Input and output | Use |
@@ -15,10 +20,10 @@ Multiply-adds per restored 640x480 frame at the default size, in billions (convo
 | | 1x | 2x |
 |---|---|---|
 | TFDATv2, 9 frames | 219 | 648 |
-| TFDATv3 window, 9 frames | 301 | 840 |
-| TFDATv3 stream, 4 frames per call, 2 read ahead | 143 | 483 |
+| TFDATv3 window, 9 frames | 331 | 904 |
+| TFDATv3 stream, 4 frames per call, 2 read ahead | 167 | 538 |
 
-So a window costs about a third more than TFDATv2, and a stream about a third less.
+So a window costs 40 to 50% more than TFDATv2, and a stream about 20% less.
 
 ## Train
 
@@ -43,7 +48,9 @@ Optional settings in `network_g`:
 
 - **`train_lookahead: [2, 4]`** makes window training resemble a stream. A window sees as many frames ahead as back. A stream sees fewer, and not the same number for every frame: with 4 frames per call and 2 read ahead, the first frame of a call sees 5 frames ahead and the last one sees 2. With this setting, every training sample gets a random look-ahead in the given range. The upper number can be at most half of `clip_size`, rounded down. Start the range at 0 if your videos have many scene cuts: the network treats past and future alike, so a sample without frames ahead also teaches the first frame after a cut. Validation and export are unaffected.
 - **`grad_frames: 4`** goes with `train_lookahead`. Only this many past frames are trained through; the ones before them only build up the state, which saves memory. It matters from a `clip_size` of 11 on.
-- **`encoder_groups: 1`** runs the first of the trunk's `num_groups` groups on every frame before frames are combined, so the network combines cleaner features. The number of weights stays the same. A stream costs about 7% more, but a 9-frame window costs about 440 instead of 301 billion multiply-adds at 1x, and 1398 instead of 840 at 2x. Whether it improves the picture has not been tested. Choose it before training: a model must run with the value it was trained with.
+- **`encoder_groups: 1`** runs the first of the trunk's `num_groups` groups on every frame before frames are combined, so the network combines cleaner features. The number of weights stays the same. A stream costs about 6% more, but a 9-frame window costs about 475 instead of 331 billion multiply-adds at 1x, and 1480 instead of 904 at 2x. Whether it improves the picture has not been tested. Choose it before training: a model must run with the value it was trained with.
+- **`hr_refine_blocks: 3`** adds two more blocks to the final refinement, which works on the finished picture. A 9-frame window costs 343 instead of 331 billion multiply-adds at 1x, and 950 instead of 904 at 2x. Checkpoints with fewer blocks still load, and give the same picture at the start.
+- **`memory_ch: 0`, `detail_ch: 0`, `local_kernel: 3`** leave out the pixel memory and the detail stage, and make the trunk's local filters as small as TFDATv2's. They are there to measure what each part is worth. The memory needs the detail stage. A checkpoint without these parts loads into a network that has them (`strict_load_g: false`), again without changing the picture.
 
 ## Export
 
