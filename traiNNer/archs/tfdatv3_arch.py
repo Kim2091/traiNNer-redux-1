@@ -995,14 +995,36 @@ class TFDATv3(nn.Module):
     def map_state_dict(self, state_dict: StateDict) -> StateDict:
         """Keep what a TFDATv2 checkpoint shares with this network (stem, trunk,
         upsampler, HR tail). Load it with ``strict_load_g: false``."""
+        own = self.state_dict()
+        state_dict = self._more_refine_blocks(state_dict, own)
         if "temporal_fusion.emb_center.weight" not in state_dict:
             return state_dict
-        own = self.state_dict()
         return {
             k: v
             for k, v in state_dict.items()
             if k in own and not k.startswith("flow_net.") and v.shape == own[k].shape
         }
+
+    @staticmethod
+    def _more_refine_blocks(state_dict: StateDict, own: StateDict) -> StateDict:
+        """``state_dict`` with as many ``hr_refine_blocks`` as this network has. The last
+        convolution comes after the blocks, so its number depends on theirs. Blocks the
+        checkpoint doesn't have start as "no change"."""
+
+        def last_conv(state: StateDict) -> int:
+            names = [k.split(".") for k in state if k.startswith("hr_refine.")]
+            return max((int(n[1]) for n in names if n[2] == "weight"), default=0)
+
+        old, new = last_conv(state_dict), last_conv(own)
+        if not 0 < old < new:
+            return state_dict
+        out = dict(state_dict)
+        for kind in ("weight", "bias"):
+            out[f"hr_refine.{new}.{kind}"] = out.pop(f"hr_refine.{old}.{kind}")
+            for block in range(old, new):
+                name = f"hr_refine.{block}.body.2.{kind}"
+                out[name] = torch.zeros_like(own[name])
+        return out
 
     def set_current_iter(self, current_iter: int) -> None:
         """Update the annealed flow loss weight, outside CUDA graph capture."""

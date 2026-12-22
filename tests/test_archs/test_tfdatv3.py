@@ -278,6 +278,29 @@ def test_loads_the_shared_part_of_tfdatv2() -> None:
     torch.testing.assert_close(net.state_dict()[name], v2.state_dict()[name])
 
 
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("blocks", [0, 1, 3])
+def test_more_refinement_blocks_keep_the_trained_refinement(
+    blocks: int, merged: bool
+) -> None:
+    v2 = tfdatv2(scale=1, clip_size=5, **SMALL)
+    torch.nn.init.normal_(v2.hr_refine[-1].weight, std=0.05)  # type: ignore[arg-type]
+    net = tfdatv3(scale=1, clip_size=5, hr_refine_blocks=blocks, **SMALL)
+    state = v2.state_dict()
+    if merged:  # what train_lrflow.py --merge leaves of it
+        old = ("flow_net.", "temporal_fusion.", "align_refine.")
+        state = {k: v for k, v in state.items() if not k.startswith(old)}
+    result = net.load_state_dict(net.map_state_dict(state), strict=False)
+    assert not result.unexpected_keys
+    x = torch.rand(1, 3, 32, 32)
+    torch.testing.assert_close(net.hr_refine(x), v2.hr_refine(x), rtol=0, atol=0)
+    # the new blocks can learn: their last convolution gets a gradient
+    net.hr_refine(x).square().sum().backward()
+    for block in range(blocks):
+        grad = net.hr_refine[2 + block].body[2].weight.grad  # type: ignore[union-attr,index]
+        assert isinstance(grad, Tensor) and grad.abs().max() > 0
+
+
 # Ops with a DirectML kernel in ONNX Runtime, plus the shape and index ops it runs
 # on the CPU next to them.
 # The ops of a default-size network that ran with DirectML (ONNX Runtime 1.24.4). At a
