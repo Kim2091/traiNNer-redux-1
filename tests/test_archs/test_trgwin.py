@@ -297,6 +297,16 @@ def test_training_losses_and_gradients() -> None:
     assert "l_g_flow_aux" not in net.get_aux_losses(net.flow_aux_anneal_iters)
 
 
+def test_channels_last_training() -> None:
+    """The trainer's use_channels_last option changes the layout of every weight."""
+    x = torch.rand(1, 5, 3, 64, 64)
+    plain = make().train()
+    last = make().train().to(memory_format=torch.channels_last)  # type: ignore[call-overload]
+    outputs = [net(x) for net in (plain, last)]
+    torch.testing.assert_close(outputs[0], outputs[1], atol=1e-5, rtol=1e-4)
+    outputs[1].mean().backward()
+
+
 def test_frozen_flow() -> None:
     net = make(train_flow=False).train()
     net(clip(5, 32, 32)).mean().backward()

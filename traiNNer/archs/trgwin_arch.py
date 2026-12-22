@@ -429,7 +429,9 @@ class LRFlow(nn.Module):
         as differences to the centre's whole pixels."""
         b, _, h, w = logits.shape
         s2 = FLOW_STRIDE**2
-        weight = F.softmax(logits.view(b, 9, s2 * h, w), dim=1).view(b, 9 * s2, h, w)
+        # reshape, not view: with channels_last weights the logits aren't contiguous
+        weight = F.softmax(logits.reshape(b, 9, s2 * h, w), dim=1)
+        weight = weight.reshape(b, 9 * s2, h, w)
         out: Tensor | None = None
         near = zip(_shifts(flow.base, 1), _shifts(flow.res, 1), strict=True)
         for i, (base, res) in enumerate(near):
