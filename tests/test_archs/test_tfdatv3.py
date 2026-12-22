@@ -389,7 +389,7 @@ def test_details_come_from_memory_and_neighbouring_frames(
             return net.detail(frame, picture, donors)
         assert net.full_size is not None
         _, kept = net.full_size.encode(frame)
-        return net.full_size.decode(tokens, frame, kept, donors)
+        return net.full_size.restore(tokens, frame, kept, donors)
 
     def run(pixels: Tensor, moved: Tensor, valid: float = 1.0) -> Tensor:
         donor = Donor(pixels, cues, torch.full((1, 1, 1, 1), valid), pixels, cues)
