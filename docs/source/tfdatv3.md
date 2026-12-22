@@ -34,6 +34,7 @@ So a window costs about a third more than TFDATv2, and a stream about a third le
    ```bash
    python scripts/training/train_lrflow.py --merge lrflow.safetensors --base tfdatv2.safetensors --out v3_init.safetensors
    ```
+   With a TFDATv2 base, the first pictures look worse than the input. TFDATv2's trunk was trained behind its own fusion module, which TFDATv3 replaces, so it has to adapt first.
 3. Create a config with `python train.py --new tfdatv3 --scale 2 --name 2x_my_model`. Set `pretrain_network_g` to the new checkpoint, `strict_load_g: false`, and `train_flow: false` in `network_g`. The rest works as for TFDATv2.
 
 You can skip steps 1 and 2 and leave `train_flow: true`. The flow then learns from the LR frames alone, which is less accurate.
