@@ -982,6 +982,43 @@ fairscale_checkpoint: false
 offload_to_cpu: false
 euclidean_dist: false
 ```
+### GWIN
+#### gwin
+
+
+```yaml
+type: gwin
+num_in_ch: 3
+num_out_ch: 3
+embed_dim: 120
+num_groups: 4
+depth_per_group: 4
+num_heads: 4
+window_size: 8
+local_kernel: 7
+mid_dim: 64
+detail_ch: 32
+hr_refine_blocks: 1
+drop_path_rate: 0.0
+```
+#### gwin_l
+
+
+```yaml
+type: gwin_l
+num_in_ch: 3
+num_out_ch: 3
+embed_dim: 120
+num_groups: 7
+depth_per_group: 4
+num_heads: 4
+window_size: 8
+local_kernel: 7
+mid_dim: 64
+detail_ch: 32
+hr_refine_blocks: 1
+drop_path_rate: 0.0
+```
 ### GateRV3
 #### gaterv3
 
@@ -2371,22 +2408,20 @@ flow_aux_weight: 0.1
 flow_aux_smooth_weight: 0.1
 flow_aux_anneal_iters: 100000
 ```
-### TFDATv3
-#### tfdatv3
+### TRGWIN
+#### trgwin
 
 
 ```yaml
-type: tfdatv3
+type: trgwin
 num_in_ch: 3
 num_out_ch: 3
 clip_size: 5
 output: center
 lookahead: 2
 embed_dim: 120
-blocks: lean
-full_size_path: true
 num_groups: 4
-depth_per_group: ~
+depth_per_group: 4
 encoder_groups: 0
 prop_depth: 1
 state_ch: ~
@@ -2395,12 +2430,8 @@ detail_ch: 32
 num_heads: 4
 window_size: 8
 local_kernel: 7
-ffn_expansion_ratio: 2.0
-aim_reduction_ratio: 8
-group_block_pattern: ~
 drop_path_rate: 0.0
 mid_dim: 64
-upsampler_type: pixelshuffle
 hr_refine_blocks: 1
 train_lookahead: ~
 grad_frames: 4

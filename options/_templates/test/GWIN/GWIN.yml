@@ -2,12 +2,12 @@
 ####################
 # General Settings
 ####################
-name: 4x_TFDATv3
-scale: 4  # 1, 2, 4
+name: 4x_GWIN
+scale: 4  # 1, 2, 3, 4, 8
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only.
 num_gpu: auto
-use_channels_last: false
+use_channels_last: true
 
 #################################
 # Dataset and Dataloader Settings
@@ -15,12 +15,11 @@ use_channels_last: false
 datasets:
   val:
     name: Val Dataset
-    type: singlevideodataset
+    type: singleimagedataset
     # Paths of the folders of LR (low res) images to run the model on.
     dataroot_lq: [
       datasets/val/dataset1/lr
     ]
-    clip_size: 5
     io_backend:
       type: disk
 
@@ -29,18 +28,14 @@ datasets:
 #####################
 # Generator model settings
 network_g:
-  type: tfdatv3
-  train_flow: true  # set false to keep a flow network that was trained with scripts/training/train_lrflow.py fixed.
-  flow_aux_weight: 0.1  # weight of the flow loss (annealed to 0 over flow_aux_anneal_iters). only used while train_flow is true.
-  flow_aux_smooth_weight: 0.1
-  flow_aux_anneal_iters: 100000
+  type: gwin
 
 ############################
 # Pretrain and Resume Paths
 ############################
 path:
   # Path of the model to run on the validation images.
-  pretrain_network_g: experiments/4x_TFDATv3/models/net_g_ema_1000.safetensors
+  pretrain_network_g: experiments/4x_GWIN/models/net_g_ema_1000.safetensors
 
 #############
 # Validation

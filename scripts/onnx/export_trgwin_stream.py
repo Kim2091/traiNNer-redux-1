@@ -1,11 +1,11 @@
-"""Export TFDATv3 as a stream step: frames and a state in, frames and a state out.
+"""Export TRGWIN as a stream step: frames and a state in, frames and a state out.
 
 ``convert_to_onnx.py`` exports the window graph (one input, one output, no state),
 which any vs-mlrt host runs today. This graph is the cheaper way to run the same
 weights: the past is carried in the state instead of being read again for every
 frame. It needs a host that feeds ``state_out`` back in.
 
-    python scripts/onnx/export_tfdatv3_stream.py -opt options/onnx/TFDATv3/my.yml --frames 4 --lookahead 2
+    python scripts/onnx/export_trgwin_stream.py -opt options/onnx/TRGWIN/my.yml --frames 4 --lookahead 2
 
 Inputs, for N = ``--frames`` and K = ``--lookahead`` (H and W multiples of the
 printed spatial multiple; the host pads and crops):
@@ -44,11 +44,11 @@ from torch import Tensor, nn
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from traiNNer.archs.tfdatv3_arch import TFDATv3, tfdatv3  # noqa: E402
+from traiNNer.archs.trgwin_arch import TRGWIN  # noqa: E402
 
 
 class StreamStep(nn.Module):
-    def __init__(self, net: TFDATv3, frames: int, lookahead: int) -> None:
+    def __init__(self, net: TRGWIN, frames: int, lookahead: int) -> None:
         super().__init__()
         self.net = net
         self.frames, self.lookahead = frames, lookahead
@@ -63,7 +63,7 @@ class StreamStep(nn.Module):
 
 
 def export_stream(
-    net: TFDATv3,
+    net: TRGWIN,
     path: Path,
     frames: int = 1,
     lookahead: int = 2,
@@ -94,9 +94,9 @@ def export_stream(
         )
 
 
-def load_net(config: dict[str, Any], weights: str | None) -> TFDATv3:
+def load_net(config: dict[str, Any], weights: str | None) -> TRGWIN:
     options = {k: v for k, v in config["network_g"].items() if k != "type"}
-    net = tfdatv3(scale=config.get("scale", 4), **options)
+    net = TRGWIN(scale=config.get("scale", 4), **options)
     if weights:
         if weights.endswith(".safetensors"):
             from safetensors.torch import load_file

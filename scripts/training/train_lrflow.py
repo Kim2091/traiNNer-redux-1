@@ -1,4 +1,4 @@
-"""Train TFDATv3's optical flow (LRFlow) by distillation, before the restoration run.
+"""Train TRGWIN's optical flow (LRFlow) by distillation, before the restoration run.
 
 A large flow network (torchvision's RAFT-large) sees the clean frames. LRFlow sees
 only their degraded versions and learns to give the same flow.
@@ -18,14 +18,13 @@ What the labels are:
 - For ``--exact`` of the pairs, exact flow instead: a still under a random camera
   move, with a second picture cut out and moving on its own path.
 
-To start TFDATv3 from the result, make a checkpoint out of it:
+To start TRGWIN from the result, make a checkpoint out of it:
 
-    python scripts/training/train_lrflow.py --merge lrflow.safetensors --out v3_init.safetensors
+    python scripts/training/train_lrflow.py --merge lrflow.safetensors --out trgwin_init.safetensors
 
 and set ``pretrain_network_g`` to it with ``strict_load_g: false`` and, in
-``network_g``, ``train_flow: false``. ``--base`` adds the other weights of a TFDATv3
-checkpoint, or of a TFDATv2 one if ``network_g`` has TFDATv2's trunk (``blocks: fdat``
-and ``full_size_path: false``).
+``network_g``, ``train_flow: false``. ``--base`` adds the other weights of a TRGWIN or
+GWIN checkpoint.
 """
 
 from __future__ import annotations
@@ -51,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import itertools
 
-from traiNNer.archs.tfdatv3_arch import (
+from traiNNer.archs.trgwin_arch import (
     FlowOutput,
     LRFlow,
     _split,
@@ -458,13 +457,7 @@ def merge(flow_path: Path, base_path: Path | None, out: Path) -> None:
             if key in state:
                 state = state[key]  # type: ignore[assignment]
                 break
-        if any(k.startswith("temporal_fusion.") for k in state):
-            print(
-                "The base is a TFDATv2 model. Only TFDATv2's trunk can use it: set "
-                "blocks: fdat and full_size_path: false in network_g."
-            )
-        old = ("flow_net.", "temporal_fusion.", "align_refine.")
-        state = {k: v for k, v in state.items() if not k.startswith(old)}
+        state = {k: v for k, v in state.items() if not k.startswith("flow_net.")}
     state |= {f"flow_net.{k}": v for k, v in load_file(str(flow_path)).items()}
     save_file({k: v.contiguous().clone() for k, v in state.items()}, str(out))
 
@@ -500,7 +493,9 @@ def main() -> None:
     parser.add_argument(
         "--merge", type=Path, help="LRFlow weights to merge, no training"
     )
-    parser.add_argument("--base", type=Path, help="with --merge: TFDATv2 or v3 weights")
+    parser.add_argument(
+        "--base", type=Path, help="with --merge: TRGWIN or GWIN weights"
+    )
     args = parser.parse_args()
 
     if args.merge:

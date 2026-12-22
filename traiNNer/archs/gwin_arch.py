@@ -11,7 +11,8 @@ A trunk block (``GWINBlock``) has window attention with narrow queries and keys,
 small and a large gated filter. Both the blocks and the path came out of a comparison of
 twelve networks on degraded animation, where they beat FDAT in quality and speed.
 
-TFDATv3 uses the same trunk and the same names, so it can start from a GWIN checkpoint.
+TRGWIN, the video version, has the same trunk under the same names, so it can start from a
+GWIN checkpoint.
 
 The exported ops are plain Conv, MatMul, Softmax, Gelu, Slice, Pad and Resize, and the
 network has no numbers that depend on the frame's size.
@@ -165,13 +166,12 @@ class ResBlock(nn.Module):
 
 
 def init_blocks(module: nn.Module) -> None:
-    """Start values for GWIN and FDAT blocks: inner layers keep the size of the signal,
+    """Start values for blocks: inner layers keep the size of the signal,
     layers that add to the features start at a tenth of it. With the usual small start
     (std 0.02) the blocks pass on almost nothing at first and learn much later."""
     for name, m in module.named_modules():
-        if isinstance(m, nn.Conv2d | nn.Linear):
-            adds = name.split(".")[-1] in ("out", "proj", "fc2", "conv")
-            adds = adds or name.endswith("conv.0")
+        if isinstance(m, nn.Conv2d):
+            adds = name.split(".")[-1] in ("out", "conv")
             fan = m.weight[0].numel()
             nn.init.normal_(m.weight, std=(0.1 if adds else 1.0) * fan**-0.5)
             if m.bias is not None:

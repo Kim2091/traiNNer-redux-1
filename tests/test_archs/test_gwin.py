@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import Tensor, nn
 from traiNNer.archs.gwin_arch import GWIN
-from traiNNer.archs.tfdatv3_arch import tfdatv3
+from traiNNer.archs.trgwin_arch import TRGWIN
 
 SMALL: dict[str, Any] = {
     "embed_dim": 32,
@@ -67,10 +67,10 @@ def test_every_part_learns(scale: int) -> None:
 
 
 @pytest.mark.parametrize("scale", [1, 2])
-def test_tfdatv3_starts_from_a_gwin_checkpoint(scale: int) -> None:
+def test_trgwin_starts_from_a_gwin_checkpoint(scale: int) -> None:
     """The video network then restores a single frame exactly as GWIN does."""
     net = make(scale)
-    video = tfdatv3(scale=scale, clip_size=1, num_heads=4, **SMALL).eval()
+    video = TRGWIN(scale=scale, clip_size=1, num_heads=4, **SMALL).eval()
     missing, unexpected = video.load_state_dict(net.state_dict(), strict=False)
     assert not unexpected
     parts = ("conv_first.", "cell.", "fuse.", "flow_net.", "full_size.near.")

@@ -102,7 +102,7 @@ ARCHS_WITHOUT_CHANNELS_LAST = {
     "temporalspanv2",
     "tfdat",
     "tfdatv2",
-    "tfdatv3",
+    "trgwin",
 }
 
 # A set of arch names whose arch requires a minimum
@@ -116,7 +116,7 @@ REQUIRE_32_HW = {
     "escrealm_xl",
     "srformerv2",
     "temporalspanv2",
-    "tfdatv3",
+    "trgwin",
 }
 REQUIRE_64_HW = {
     "cascadedgaze",
@@ -141,7 +141,7 @@ TEMPORAL_ARCHS = {
     "temporalspanv2",
     "tfdat",
     "tfdatv2",
-    "tfdatv3",
+    "trgwin",
 }
 
 # Deprecated archs, mapped to the reason shown to users. A deprecated arch stays
@@ -1385,7 +1385,7 @@ ALL_ARCHS: list[ArchInfo] = [
         },
     },
     {
-        "names": ["TFDATv3"],
+        "names": ["TRGWIN"],
         "scales": [1, 2, 4],
         "pth_override": True,
         "video_override": True,
@@ -1468,6 +1468,10 @@ ALL_ARCHS: list[ArchInfo] = [
     {
         "names": ["FDAT_medium", "FDAT_light", "FDAT_tiny", "FDAT_large", "FDAT_XL"],
         "scales": ALL_SCALES,
+    },
+    {
+        "names": ["GWIN", "GWIN_L"],
+        "scales": [1, 2, 3, 4, 8],
     },
     {
         "names": ["ESCRealM", "ESCRealM_XL"],

@@ -3,7 +3,7 @@
 # General Settings
 # https://trainner-redux.readthedocs.io/en/latest/config_reference.html#top-level-options
 #########################################################################################
-name: 4x_TFDATv3_OTF_finetune
+name: 4x_TRGWIN_OTF_finetune
 scale: 4  # 1, 2, 4
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only. Only recommended if fp16 doesn't work.
@@ -121,7 +121,7 @@ datasets:
 #####################################################################
 # Generator model settings
 network_g:
-  type: tfdatv3
+  type: trgwin
   train_flow: true  # set false to keep a flow network that was trained with scripts/training/train_lrflow.py fixed.
   flow_aux_weight: 0.1  # weight of the flow loss (annealed to 0 over flow_aux_anneal_iters). only used while train_flow is true.
   flow_aux_smooth_weight: 0.1
