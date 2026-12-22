@@ -409,9 +409,8 @@ def test_converter_traces_at_a_size_the_network_needs_no_padding_for() -> None:
     assert all(32 % make(scale=scale).align == 0 for scale in (1, 2, 4))
 
 
-def test_fixed_size_onnx_slices_no_single_pixel(tmp_path: Path) -> None:
-    """DirectML can't compile a graph that cuts a 1x1 picture out of a larger one
-    ("The parameter is incorrect"), though ONNX Runtime's CPU runs it."""
+def fixed_size_stream(tmp_path: Path) -> tuple[Any, dict[str, list[int]]]:
+    """The graph of an exported stream step, and the shape of every tensor in it."""
     onnx = pytest.importorskip("onnx")
     file = tmp_path / "stream.onnx"
     load_script("onnx/export_tfdatv3_stream.py").export_stream(
@@ -422,11 +421,34 @@ def test_fixed_size_onnx_slices_no_single_pixel(tmp_path: Path) -> None:
         v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
         for v in model.graph.value_info
     }
-    slices = [n for n in model.graph.node if n.op_type == "Slice"]
+    return model.graph, shapes
+
+
+def test_fixed_size_onnx_slices_no_single_pixel(tmp_path: Path) -> None:
+    """DirectML can't compile a graph that cuts a 1x1 picture out of a larger one
+    ("The parameter is incorrect"), though ONNX Runtime's CPU runs it."""
+    graph, shapes = fixed_size_stream(tmp_path)
+    slices = [n for n in graph.node if n.op_type == "Slice"]
     assert any(len(shapes.get(n.output[0], [])) == 4 for n in slices)
     for node in slices:
         shape = shapes.get(node.output[0], [])
         assert len(shape) != 4 or shape[2:] != [1, 1], node.name
+
+
+def test_onnx_adds_no_number_per_batch_entry_to_a_convolution(tmp_path: Path) -> None:
+    """TensorRT 11.5 can't build it: "Accumulator and output must have the same
+    dimensions"."""
+    graph, shapes = fixed_size_stream(tmp_path)
+    convolved = {n.output[0] for n in graph.node if n.op_type == "Conv"}
+    checked = 0
+    for node in graph.node:
+        if node.op_type != "Add" or not convolved & {*node.input}:
+            continue
+        for name in node.input:
+            shape = shapes.get(name, [])
+            checked += len(shape) == 4
+            assert len(shape) != 4 or shape[0] == 1 or shape[1:] != [1, 1, 1], node.name
+    assert checked > 10
 
 
 def test_stream_onnx(tmp_path: Path) -> None:

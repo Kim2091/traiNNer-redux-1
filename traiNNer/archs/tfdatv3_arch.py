@@ -703,9 +703,13 @@ class DonorFusion(nn.Module):
         for donor in donors:
             tokens = self.donor_norm(donor.tokens)
             cues = F.leaky_relu(self.cue_embed(donor.cues), 0.2)
-            bias = self.cue_bias(cues) + (donor.valid - 1) * 1e4
+            bias = self.cue_bias(cues)
+            # Not added to bias: TensorRT 11.5 can't build a convolution followed by an
+            # addition of one number per batch entry.
+            closed = ((donor.valid - 1) * 1e4).expand(b, nh, 1, 1)
+            closed = closed.reshape(b * nh, 1, 1, 1)
             for i, key in enumerate(_shifts(self.key(tokens), self.radius)):
-                score = heads(q * key).sum(dim=1, keepdim=True)
+                score = heads(q * key).sum(dim=1, keepdim=True) + closed
                 rel = self.rel_bias[:, i].view(1, nh, 1, 1)
                 logits.append(score + (bias + rel).reshape(b * nh, 1, h, w))
             values += _shifts(self.value(tokens), self.radius)
