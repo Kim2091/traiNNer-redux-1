@@ -218,6 +218,75 @@ def test_reset_is_a_new_stream() -> None:
     assert_same(joined[1:], plain)
 
 
+def make_deghost(**kwargs: Any) -> TRGWIN:
+    net = make(deghost=True, **kwargs)
+    with torch.no_grad():
+        for name in ("unmoved_tokens", "unmoved_memory", "ghost_share"):
+            if hasattr(net, name):
+                getattr(net, name).weight.normal_(std=0.1)
+        assert net.full_size.unmoved is not None
+        net.full_size.unmoved.weight.normal_(std=0.05)
+    return net
+
+
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_deghost_starts_as_the_network_without_it(scale: int) -> None:
+    plain, x = make(scale=scale), clip(5)
+    net = TRGWIN(scale=scale, clip_size=5, deghost=True, **SMALL).eval()
+    missing, extra = net.load_state_dict(plain.state_dict(), strict=False)
+    assert not extra
+    assert all("unmoved" in k or "ghost_share" in k for k in missing)
+    with torch.no_grad():
+        assert_same(net(x), plain(x))
+
+
+def test_deghost_can_undo_a_ghost_exactly() -> None:
+    """A share of the unmoved frame before is all it takes."""
+    net = TRGWIN(scale=1, clip_size=5, deghost=True, **SMALL).eval()
+    x = clip(5)
+    share = 0.2
+    haunted = x.clone()
+    haunted[:, 2] = (1 - share) * x[:, 2] + share * x[:, 1]
+    with torch.no_grad():
+        net.ghost_share.bias[0] = share / (1 - share)  # type: ignore[index]
+        assert_same(net(haunted), x[:, 2])
+
+
+@pytest.mark.parametrize("ahead", [1, 2])
+def test_deghost_stream_equals_whole_sequence(ahead: int) -> None:
+    net, x = make_deghost(output="sequence", lookahead=ahead), clip(8)
+    with torch.no_grad():
+        state: RecurrentState | None = None
+        steps = []
+        for t in range(6):
+            y, state = net.forward_sequence(x[:, t : t + 1 + ahead], state, n_out=1)
+            steps.append(y)
+        assert state is not None
+        # what stands in front of a starting stream must not matter
+        h, previous = torch.zeros_like(state.h), torch.rand_like(x[:, :1])
+        for t in range(6):
+            frames = torch.cat([previous, x[:, t : t + 1 + ahead]], dim=1)
+            y, h = net.forward_stream(frames, h, lookahead=ahead)
+            previous = x[:, t : t + 1]
+            assert_same(y, steps[t])
+
+
+def test_deghost_looks_across_cuts_but_not_ahead_of_them() -> None:
+    net, x = make_deghost(output="sequence", lookahead=0), clip(6)
+    reset = torch.zeros(1, 6, dtype=torch.bool)
+    reset[0, 3] = True
+    other = x.clone()
+    other[:, 3:] = clip(6, seed=3)[:, 3:]
+    with torch.no_grad():
+        first = net.forward_sequence(x, reset_mask=reset, n_out=6)[0]
+        second = net.forward_sequence(other, reset_mask=reset, n_out=6)[0]
+        assert_same(first[:, :3], second[:, :3])
+        other = x.clone()
+        other[:, 2] = clip(6, seed=3)[:, 2]
+        second = net.forward_sequence(other, reset_mask=reset, n_out=6)[0]
+        assert (first[:, 3] - second[:, 3]).abs().max() > 1e-4
+
+
 def test_state_stays_bounded_over_a_long_stream() -> None:
     net = make(output="sequence", lookahead=0)
     x = clip(2, 32, 32)

@@ -714,14 +714,22 @@ class NeighbourPath(FullSizePath):
     are added up, so their order and number are free. Starts without them.
     """
 
-    def __init__(self, frame_ch: int, state_ch: int, *args: Any) -> None:
+    def __init__(self, frame_ch: int, state_ch: int, deghost: bool, *args: Any) -> None:
         super().__init__(frame_ch, *args)
         seen = 2 * frame_ch + self.lr_ch + state_ch + N_CUES
         self.near = nn.Conv2d(seen, self.lr_ch, 3, 1, 1)
+        # the frame, and how the unmoved neighbours differ from it
+        self.unmoved = (
+            nn.Conv2d(3 * frame_ch + self.lr_ch, self.lr_ch, 3, 1, 1)
+            if deghost
+            else None
+        )
 
     def init_weights(self) -> None:
         super().init_weights()
         nn.init.zeros_(self.near.weight)
+        if self.unmoved is not None:
+            nn.init.zeros_(self.unmoved.weight)
 
     def restore(
         self,
@@ -729,12 +737,16 @@ class NeighbourPath(FullSizePath):
         frame: Tensor,
         kept: Sequence[Tensor],
         donors: Sequence[tuple[Donor, Tensor]],
+        unmoved: Tensor | None = None,
     ) -> Tensor:
         """``decode`` with ``donors``: each with the neighbouring frame, moved onto this
-        one."""
+        one. ``unmoved``: see ``_unmoved``."""
 
         def add_neighbours(x: Tensor) -> Tensor:
             out = x
+            if self.unmoved is not None and unmoved is not None:
+                ghost = self.unmoved(torch.cat([frame, x, unmoved], dim=1))
+                out = out + F.leaky_relu(ghost, 0.2)
             for donor, moved in donors:
                 brought = [frame, x, donor.pixels, moved - frame, donor.pixel_cues]
                 near = F.leaky_relu(self.near(torch.cat(brought, dim=1)), 0.2)
@@ -778,6 +790,8 @@ class TRGWIN(nn.Module):
     ``grad_frames`` make window training resemble a stream, see ``_stream_like``.
 
     ``memory_ch`` channels of the state are a ``PixelMemory`` (0 leaves it out).
+    ``deghost`` also shows the network the neighbouring frames where they are, not moved
+    along with the picture, so that it can remove ghosting (see ``_unmoved``).
     ``detail_ch`` and ``mid_dim`` are the widths of the layers at HR and at half that
     size, ``hr_refine_blocks`` how many residual blocks follow at HR size, and
     ``local_kernel`` the size of the blocks' large depthwise filters.
@@ -805,6 +819,7 @@ class TRGWIN(nn.Module):
         drop_path_rate: float = 0.0,
         mid_dim: int = 64,
         hr_refine_blocks: int = 1,
+        deghost: bool = False,
         train_lookahead: Sequence[int] | None = None,
         grad_frames: int = 4,
         train_flow: bool = True,
@@ -884,6 +899,7 @@ class TRGWIN(nn.Module):
         self.full_size = NeighbourPath(
             num_in_ch,
             self.state_ch,
+            deghost,
             num_out_ch,
             embed_dim,
             [mid_dim] * (len(steps) - 1) + [detail_ch],
@@ -891,6 +907,13 @@ class TRGWIN(nn.Module):
             int(math.log2(u)),
             hr_refine_blocks,
         )
+        self.deghost = deghost
+        if deghost:
+            both = 2 * num_in_ch
+            self.unmoved_tokens = nn.Conv2d(both * u**2, embed_dim, 3, 1, 1, bias=False)
+            if memory_ch:
+                self.unmoved_memory = nn.Conv2d(both, memory_ch, 3, 1, 1, bias=False)
+            self.ghost_share = nn.Conv2d(embed_dim, 2, 3, 1, 1)
         self.apply(self._init_weights)
         for module in (self.conv_first, self.conv_after):
             init_convs(module)
@@ -900,6 +923,10 @@ class TRGWIN(nn.Module):
             self.cell.memory.init_weights()
         self.full_size.init_weights()
         nn.init.zeros_(self.fuse.proj.weight)  # starts as the single-frame network
+        if deghost:  # starts as the network without it
+            for name in ("unmoved_tokens", "unmoved_memory", "ghost_share"):
+                if hasattr(self, name):
+                    nn.init.zeros_(getattr(self, name).weight)
         for fusion in (self.fuse, self.cell.fuse):
             nn.init.zeros_(fusion.cue_bias.weight)
         # after apply(): LRFlow has its own init
@@ -1076,19 +1103,55 @@ class TRGWIN(nn.Module):
         donor = None if state is None else self._donor(parts, state, flow)[0]
         return self.cell(x, seen, donor)
 
+    def _unmoved(self, x: Tensor, h0: Tensor | None, reset: Tensor | None) -> Tensor:
+        """How the frames before and after differ from each frame, at the same place.
+
+        Ghosting (a share of the previous frame left in this one) stays where that frame
+        had its lines. Everything else sees the neighbours moved along with the picture,
+        where the ghost and its source no longer meet. (B, T, 2 * channels, H, W), 0
+        where there is no such frame.
+
+        A new scene doesn't hide the frame before it: ghosts also cross cuts.
+        """
+        step = x[:, 1:] - x[:, :-1]
+        none = torch.zeros_like(x[:, :1])
+        before, after = -step, step
+        if h0 is not None:  # a stream that just starts has no frame before
+            valid = h0[:, -1:].amax((2, 3), keepdim=True)[:, None].to(x.dtype)
+            before = torch.cat([before[:, :1] * valid, before[:, 1:]], dim=1)
+        if reset is not None:
+            after = after * (~reset[:, 1:].bool())[..., None, None, None].to(x.dtype)
+        before = torch.cat([none, before], dim=1)
+        return torch.cat([before, torch.cat([after, none], dim=1)], dim=2)
+
     def _reconstruct(
-        self, x: Tensor, frame: Tensor, donors: Sequence[tuple[Donor, Tensor]] = ()
+        self,
+        x: Tensor,
+        frame: Tensor,
+        donors: Sequence[tuple[Donor, Tensor]] = (),
+        unmoved: Tensor | None = None,
     ) -> Tensor:
         trunk = self.groups[self.encoder_groups :]
         tokens, kept = self.full_size.encode(frame)
         x = x if tokens is None else x + tokens
         x = self.conv_after(trunk(x)) + x
-        out = self.full_size.restore(x, frame, kept, donors)
+        out = self.full_size.restore(x, frame, kept, donors, unmoved)
         if self.res_connect:
             base = frame
+            if unmoved is not None:  # frame = (1 - a) * clean + a * neighbour
+                share = self.ghost_share(x)
+                if self.unshuffle > 1:
+                    share = F.interpolate(
+                        share,
+                        scale_factor=float(self.unshuffle),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                before, after = unmoved.chunk(2, dim=1)
+                base = base - share[:, :1] * before - share[:, 1:] * after
             if self.upscale > 1:
                 base = F.interpolate(
-                    frame,
+                    base,
                     scale_factor=float(self.upscale),
                     mode="bilinear",
                     align_corners=False,
@@ -1132,13 +1195,21 @@ class TRGWIN(nn.Module):
         # Everything that doesn't depend on a state runs batched over frames.
         skip = 1 if anchor else 0
         images = _unshuffle(_merge_time(x[:, skip:]), self.unshuffle)
-        feats = self.conv_first(images)
+        unmoved = self._unmoved(x, h0, reset) if self.deghost else None
+        if unmoved is None:
+            feats = self.conv_first(images)
+        else:
+            ghosts = _unshuffle(_merge_time(unmoved[:, skip:]), self.unshuffle)
+            feats = self.conv_first[0](images) + self.unmoved_tokens(ghosts)
+            feats = self.conv_first[1:](feats)
         if self.encoder_groups:
             feats = call(self.groups[: self.encoder_groups], feats)
         feats = _split_time(feats, t_all - skip)
         seen: Tensor | None = None
         if self.cell.memory is not None:
             pixels = self.cell.memory.encode(_merge_time(x[:, skip:]))
+            if unmoved is not None:
+                pixels = pixels + self.unmoved_memory(_merge_time(unmoved[:, skip:]))
             seen = _split_time(pixels, t_all - skip)
 
         def feat(t: int) -> Tensor:
@@ -1231,7 +1302,10 @@ class TRGWIN(nn.Module):
         if donors:
             fused = self.fuse(fused, [donor for donor, _ in donors])
         centre = torch.cat([x[:, t] for t in frames])
-        out = call(self._reconstruct, fused, centre, donors)
+        ghosts = None
+        if unmoved is not None:
+            ghosts = torch.cat([unmoved[:, t] for t in frames])
+        out = call(self._reconstruct, fused, centre, donors, ghosts)
         return out, h.get(last) if need_state else None
 
     def pad(self, x: Tensor) -> Tensor:
