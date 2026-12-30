@@ -13,6 +13,10 @@ printed spatial multiple; the host pads and crops):
                                            call, the N frames to restore, then the
                                            K frames after them
     state      (1, S, H, W)                the previous call's state_out
+    sliders    (1, 3)                      only for a model with sliders: noise removal
+                                           0..1, sharpness 0..1.5, detail 0..1; they may
+                                           change from call to call. --slider-values
+                                           fixes them, and the input is left out
 
 Outputs:
     output     (1, 3 * N, H * scale, W * scale)
@@ -47,7 +51,7 @@ from torch import Tensor, nn
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from traiNNer.archs.trgwin_arch import TRGWIN  # noqa: E402
+from traiNNer.archs.trgwin_arch import SLIDERS, TRGWIN  # noqa: E402
 
 
 class StreamStep(nn.Module):
@@ -56,11 +60,13 @@ class StreamStep(nn.Module):
         self.net = net
         self.frames, self.lookahead = frames, lookahead
 
-    def forward(self, frames: Tensor, state: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(
+        self, frames: Tensor, state: Tensor, sliders: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
         c = self.net.num_in_ch
         b, _, h, w = frames.shape
         clip = frames.view(b, 1 + self.frames + self.lookahead, c, h, w)
-        out, state = self.net.forward_stream(clip, state, self.lookahead)
+        out, state = self.net.forward_stream(clip, state, self.lookahead, sliders)
         h, w = out.shape[-2:]
         return out.reshape(b, self.frames * c, h, w), state
 
@@ -84,10 +90,10 @@ def coordinate_nodes(model: onnx.ModelProto) -> list[str]:
     return sorted(found)
 
 
-# ops that only move or add up values
+# ops that only move, add up or weigh values
 PASS_ON = {
-    "Add", "Cast", "Concat", "Expand", "Gather", "Identity", "Reshape", "Resize",
-    "Slice", "Split", "Squeeze", "Transpose", "Unsqueeze",
+    "Add", "Cast", "Concat", "Expand", "Gather", "Identity", "Mul", "Reshape",
+    "Resize", "Slice", "Split", "Squeeze", "Sub", "Transpose", "Unsqueeze",
 }  # fmt: skip
 
 
@@ -114,15 +120,21 @@ def export_stream(
     size: tuple[int, int] | None = None,
     opset: int = 19,
     fast_warp: bool = True,
+    fix_sliders: bool = False,
 ) -> None:
     """Write the FP32 graph. ``size`` (H, W) fixes the frame size; None leaves it
-    dynamic. ``fast_warp`` moves the states with GridSample instead of a lookup."""
+    dynamic. ``fast_warp`` moves the states with GridSample instead of a lookup.
+    ``fix_sliders`` builds the network's ``slider_values`` in, without an input."""
     h, w = size or (4 * net.align, 6 * net.align)
     if h % net.align or w % net.align:
         raise ValueError(f"size must be a multiple of {net.align}, got {h}x{w}")
     # eval() on the wrapper: the exporter puts the wrapper's own mode back afterwards
     step = StreamStep(net, frames, lookahead).eval()
     names = {"inputs": ["frames", "state"], "outputs": ["output", "state_out"]}
+    extra: tuple[Tensor, ...] = ()
+    if net.sliders is not None and not fix_sliders:
+        names["inputs"].append("sliders")
+        extra = (torch.tensor([net.slider_values]),)
     axes = {n: {2: "height", 3: "width"} for n in ("frames", "state", "state_out")}
     axes["output"] = {2: "out_height", 3: "out_width"}
     count = net.num_in_ch * (1 + frames + lookahead)
@@ -131,7 +143,11 @@ def export_stream(
         with torch.inference_mode():
             torch.onnx.export(
                 step,
-                (torch.rand(1, count, h, w), torch.zeros(1, net.state_ch + 1, h, w)),
+                (
+                    torch.rand(1, count, h, w),
+                    torch.zeros(1, net.stream_state_ch, h, w),
+                    *extra,
+                ),
                 str(path),
                 dynamo=False,
                 opset_version=opset,
@@ -179,6 +195,13 @@ def main() -> None:
         help="how the states are moved. grid_sample is much faster in TensorRT; use "
         "lookup if something other than --dtype or Vapourkit lowers the precision",
     )
+    parser.add_argument(
+        "--slider-values",
+        type=float,
+        nargs=len(SLIDERS),
+        metavar=("NOISE_REMOVAL", "SHARPNESS", "DETAIL"),
+        help="fix the sliders to these values, for a player that can't set them",
+    )
     parser.add_argument("--out", type=Path, help="default: onnx/<name>_stream_...onnx")
     args = parser.parse_args()
 
@@ -198,7 +221,14 @@ def main() -> None:
     )
     out.parent.mkdir(parents=True, exist_ok=True)
     fast_warp = args.warp == "grid_sample"
-    export_stream(net, out, args.frames, args.lookahead, size, args.opset, fast_warp)
+    if args.slider_values:
+        if net.sliders is None:
+            parser.error("--slider-values: this model has no sliders")
+        net.slider_values = tuple(args.slider_values)
+    fixed = args.slider_values is not None
+    export_stream(
+        net, out, args.frames, args.lookahead, size, args.opset, fast_warp, fixed
+    )
     if args.dtype != "fp32":
         from convert_to_onnx import convert_onnx_to_low_precision, ort_basic_optimize
         from traiNNer.utils.logger import get_root_logger
@@ -223,17 +253,18 @@ def main() -> None:
     # For the host: the spatial multiple and the scale (Vapourkit reads both), and
     # channel counts that the tracer left open
     graph = onnx.load(str(out))
-    counts = (net.num_in_ch * args.frames, net.state_ch + 1)
+    counts = (net.num_in_ch * args.frames, net.stream_state_ch)
     for value, count in zip(graph.graph.output, counts, strict=True):
         dims = value.type.tensor_type.shape.dim
         dims[0].dim_value, dims[1].dim_value = 1, count
-    onnx.helper.set_model_props(
-        graph, {"spatialMultiple": str(net.align), "scale": str(net.upscale)}
-    )
+    props = {"spatialMultiple": str(net.align), "scale": str(net.upscale)}
+    if net.sliders is not None and not fixed:
+        props["sliders"] = ",".join(SLIDERS)
+    onnx.helper.set_model_props(graph, props)
     onnx.save(graph, str(out))
     onnx.checker.check_model(str(out))
     print(f"Saved {out.absolute()}")
-    print(f"Spatial multiple: {net.align}, state channels: {net.state_ch + 1}")
+    print(f"Spatial multiple: {net.align}, state channels: {net.stream_state_ch}")
 
 
 if __name__ == "__main__":

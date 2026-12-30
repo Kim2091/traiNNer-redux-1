@@ -53,9 +53,45 @@ Optional settings in `network_g`:
 - **`encoder_groups: 1`** runs the first of the trunk's `num_groups` groups on every frame before frames are combined, so the network combines cleaner features. The number of weights stays the same. A stream costs about 6% more, but a 9-frame window costs about 452 instead of 317 billion multiply-adds at 1x, and 1384 instead of 846 at 2x. Whether it improves the picture has not been tested. Choose it before training: a model must run with the value it was trained with.
 - **`hr_refine_blocks: 3`** adds two more blocks at full output size, at the end of the full-size path. A 9-frame window costs 329 instead of 317 billion multiply-adds at 1x, and 892 instead of 846 at 2x.
 - **`deghost: true`** is for footage with ghosting, where a faint share of the previous frame is left in the next one. TRGWIN normally only sees its neighbours moved along with the picture, and there a ghost no longer lines up with the frame it came from. With this option it also sees them unmoved, and can subtract the ghost directly. It costs almost nothing. The training clips have to contain ghosting, at least a third of them.
+- **`sliders: true`** lets you adjust the finished model, see [Sliders](#sliders).
+- **`passes: 2`** removes most of the faint grid that the trunk draws by itself. At 2x these are fine lines every 4 pixels, which get stronger in a GAN stage. Every picture is restored twice, the second time moved by half a block, and both are averaged. It takes twice the time, needs no training, and works for validation, windows and streams. `grid_loss_weight: 1` under `train` weakens the grid itself: in one 2x GAN stage by about a third. The two can be combined.
 - **`num_groups: 7`** makes the trunk nearly twice as deep (28 instead of 16 blocks). On single frames it was about 0.3 dB (cartoon) and 0.15 dB (anime film) better, and ran at 60% of the speed.
 - **`detail_ch: 32`, `mid_dim: 64`** are the widths of the full-size path at full and at half size.
 - **`memory_ch: 0`** leaves out the pixel memory, and **`local_kernel: 3`** makes the trunk's large filters as small as the others. They are there to measure what each part is worth.
+
+## Sliders
+
+With `sliders: true`, one model covers a range of looks, and the player or the export sets them:
+
+| Slider | Range | At 0 | At 1 (normal) |
+|---|---|---|---|
+| noise removal | 0 to 1 | the LR's noise stays in the picture | all noise is removed |
+| sharpness | 0 to 1.5 | a soft picture | as sharp as the HR; above 1 sharper than it |
+| detail | 0 to 1 | without the texture of the GAN stage | with all of it |
+
+They work on the restoring step only, not on what is carried from frame to frame, so they can change in the middle of a video. They cost next to no speed.
+
+**Training:** nothing else has to be prepared. Half of the training clips keep the normal value of a slider, the other half get a random one and an HR changed to match it. The HR files stay as they are.
+
+- An existing TRGWIN can get sliders: set `sliders: true` and `strict_load_g: false`, and train on. It starts as the same model.
+- Detail only learns something in a GAN stage. It scales the losses in `detail_losses`, by default the GAN loss. Use `detail_losses: [ganloss, perceptualloss]` for a stronger effect.
+- Noise removal needs to know the noise in the LR, which is estimated by comparing LR and HR. This works well for blur and noise. On heavily damaged tape, a part of the other damage counts as noise, and comes back at low settings too.
+- `use_moa` and `eco` can't be combined with sliders, because they mix HRs.
+
+```yaml
+network_g:
+  type: trgwin
+  sliders: true
+  slider_values: [1, 1, 1]  # noise removal, sharpness, detail: used for validation and window exports
+
+train:
+  sliders:
+    change_prob: 0.5
+    max_sharpness: 1.5
+    detail_losses: [ganloss]
+```
+
+**Export:** [Hooking up the TRGWIN sliders](trgwin_sliders.md) has the details for players and scripts. A stream gets a third input `sliders`, which a player can change while it plays. `--slider-values 0.8 1.2 1` fixes them instead. A window export has only one input, so it always uses the `slider_values` of its config.
 
 ## Export
 

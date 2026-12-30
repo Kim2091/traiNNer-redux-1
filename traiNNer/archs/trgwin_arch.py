@@ -37,6 +37,7 @@ import copy
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, NamedTuple
 
 import torch
@@ -60,6 +61,8 @@ N_CUES = 4
 # Cubic sampling can amplify a pattern by up to 6% per step. With this much carried over
 # at most, a pixel memory can't grow over a long stream (0.9 * 1.06 < 1).
 MEMORY_KEEP = 0.9
+# The settings a network with ``sliders`` takes, in this order. 1 is the normal value.
+SLIDERS = ("noise_removal", "sharpness", "detail")
 
 
 # --- sampling -----------------------------------------------------------------
@@ -738,9 +741,11 @@ class NeighbourPath(FullSizePath):
         kept: Sequence[Tensor],
         donors: Sequence[tuple[Donor, Tensor]],
         unmoved: Tensor | None = None,
+        scales: Tensor | None = None,
     ) -> Tensor:
         """``decode`` with ``donors``: each with the neighbouring frame, moved onto this
-        one. ``unmoved``: see ``_unmoved``."""
+        one. ``unmoved``: see ``_unmoved``. ``scales``: the sliders' part for the last
+        layers, see ``SliderControl``."""
 
         def add_neighbours(x: Tensor) -> Tensor:
             out = x
@@ -753,7 +758,8 @@ class NeighbourPath(FullSizePath):
                 out = out + near * donor.valid
             return out
 
-        return self.decode(x, kept, add_neighbours)
+        before_picture = None if scales is None else partial(_modulate, scales=scales)
+        return self.decode(x, kept, add_neighbours, before_picture)
 
 
 @dataclass
@@ -765,6 +771,48 @@ class RecurrentState:
 
     def detach(self) -> RecurrentState:
         return RecurrentState(self.h.detach(), self.x_prev.detach())
+
+
+# --- settings that can be changed after training ----------------------------------
+
+
+class SliderControl(nn.Module):
+    """Turns the slider values into a scale and an offset per channel, for the features
+    at several places of the network. Starts as "no change", so weights trained without
+    sliders give the same picture.
+    """
+
+    def __init__(self, channels: Sequence[int], hidden: int = 64) -> None:
+        super().__init__()
+        self.sizes = [2 * c for c in channels]
+        self.embed = nn.Sequential(
+            nn.Linear(len(SLIDERS), hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+        )
+        self.to_scales = nn.Linear(hidden, sum(self.sizes))
+        nn.init.zeros_(self.to_scales.weight)
+        nn.init.zeros_(self.to_scales.bias)
+
+    def forward(self, values: Tensor) -> list[Tensor]:
+        """``values`` (B, 3). One (B, 2 * channels, 1, 1) per place."""
+        with torch.autocast(values.device.type, enabled=False):
+            centred = (_like(values, self.to_scales.weight) - 0.5) * 2
+            scales = self.to_scales(self.embed(centred))
+        return [
+            part.reshape(-1, size, 1, 1)
+            for part, size in zip(
+                scales.split(self.sizes, dim=1), self.sizes, strict=True
+            )
+        ]
+
+
+def _modulate(x: Tensor, scales: Tensor | None) -> Tensor:
+    if scales is None:
+        return x
+    scale, offset = _like(scales, x).chunk(2, dim=1)
+    return x * (1 + scale) + offset
 
 
 # --- network --------------------------------------------------------------------
@@ -795,6 +843,16 @@ class TRGWIN(nn.Module):
     ``detail_ch`` and ``mid_dim`` are the widths of the layers at HR and at half that
     size, ``hr_refine_blocks`` how many residual blocks follow at HR size, and
     ``local_kernel`` the size of the blocks' large depthwise filters.
+
+    ``sliders`` lets the restored picture be adjusted after training (see ``SLIDERS``).
+    ``forward`` takes the values as ``sliders`` (B, 3), or uses ``slider_values``. They
+    only steer the trunk and the full-size path: the carried state doesn't depend on
+    them, so they may change in the middle of a video.
+
+    ``passes: 2`` restores every picture a second time, moved by half a block of the
+    trunk, and averages both. That removes most of the faint grid which the trunk's
+    blocks draw at 1x and 2x, at twice the cost. Only for inference: training always
+    runs one pass (``train.grid_loss_weight`` weakens the grid itself).
     """
 
     def __init__(
@@ -820,6 +878,9 @@ class TRGWIN(nn.Module):
         mid_dim: int = 64,
         hr_refine_blocks: int = 1,
         deghost: bool = False,
+        sliders: bool = False,
+        slider_values: Sequence[float] = (1.0, 1.0, 1.0),
+        passes: int = 1,
         train_lookahead: Sequence[int] | None = None,
         grad_frames: int = 4,
         train_flow: bool = True,
@@ -850,6 +911,12 @@ class TRGWIN(nn.Module):
             raise ValueError("local_kernel must be odd")
         if detail_ch < 1:
             raise ValueError("detail_ch must be above 0")
+        if len(slider_values) != len(SLIDERS):
+            raise ValueError(f"slider_values needs {len(SLIDERS)} numbers: {SLIDERS}")
+        if passes not in (1, 2):
+            raise ValueError("passes must be 1 or 2")
+        if passes == 2 and output != "center":
+            raise ValueError("passes: 2 needs output: center (streams support it too)")
         self.encoder_groups = encoder_groups
         self.train_lookahead = tuple(train_lookahead) if train_lookahead else None
         self.grad_frames = grad_frames
@@ -929,8 +996,16 @@ class TRGWIN(nn.Module):
                     nn.init.zeros_(getattr(self, name).weight)
         for fusion in (self.fuse, self.cell.fuse):
             nn.init.zeros_(fusion.cue_bias.weight)
-        # after apply(): LRFlow has its own init
+        # after apply(): these have their own init
         self.flow_net = LRFlow(num_in_ch)
+        # in front of every trunk block, behind the trunk, and in front of the last layers
+        blocks = (num_groups - encoder_groups) * depth_per_group
+        self.sliders = (
+            SliderControl([embed_dim] * (blocks + 1) + [detail_ch]) if sliders else None
+        )
+        self.slider_values = tuple(float(v) for v in slider_values)
+        # Half a block, in LR pixels. Above 2x the trunk works on single pixels.
+        self.pass_shift = u // 2 if passes == 2 else 0
 
         self.align = math.lcm(u * window_size, FLOW_STRIDE * 4)
         # How states and frames are moved, see ``warp_grid_sample``. Not an option of the
@@ -965,6 +1040,11 @@ class TRGWIN(nn.Module):
     def is_recurrent(self) -> bool:
         """Read by trainers that unroll sequences with a carried state."""
         return self.output == "sequence"
+
+    @property
+    def stream_state_ch(self) -> int:
+        """Channels of the state that ``forward_stream`` takes and returns."""
+        return (self.state_ch + 1) * (2 if self.pass_shift else 1)
 
     # -- auxiliary losses
 
@@ -1130,12 +1210,24 @@ class TRGWIN(nn.Module):
         frame: Tensor,
         donors: Sequence[tuple[Donor, Tensor]] = (),
         unmoved: Tensor | None = None,
+        sliders: Tensor | None = None,
     ) -> Tensor:
         trunk = self.groups[self.encoder_groups :]
         tokens, kept = self.full_size.encode(frame)
         x = x if tokens is None else x + tokens
-        x = self.conv_after(trunk(x)) + x
-        out = self.full_size.restore(x, frame, kept, donors, unmoved)
+        last = None
+        if self.sliders is None:
+            x = self.conv_after(trunk(x)) + x
+        else:
+            *before_block, behind, last = self.sliders(self._slider_batch(sliders, x))
+            y, scales = x, iter(before_block)
+            for group in trunk:
+                z = y
+                for block in group.blocks:  # type: ignore[union-attr]
+                    z = block(_modulate(z, next(scales)))
+                y = y + group.conv(z)  # type: ignore[operator]
+            x = _modulate(self.conv_after(y) + x, behind)
+        out = self.full_size.restore(x, frame, kept, donors, unmoved, last)
         if self.res_connect:
             base = frame
             if unmoved is not None:  # frame = (1 - a) * clean + a * neighbour
@@ -1159,6 +1251,15 @@ class TRGWIN(nn.Module):
             out = out + base
         return out
 
+    def _slider_batch(self, values: Tensor | None, x: Tensor) -> Tensor:
+        """One row of values per picture of the batch ``x``, whose clips repeat frame by
+        frame."""
+        if values is None:
+            return torch.tensor([self.slider_values], device=x.device)
+        rows = int(values.shape[0])
+        # a single row fits every batch as it is
+        return values if rows == 1 else values.repeat(x.shape[0] // rows, 1)
+
     def _run(
         self,
         x: Tensor,
@@ -1171,6 +1272,7 @@ class TRGWIN(nn.Module):
         exact_flow: Tensor | None = None,
         use_checkpoint: bool = False,
         reconstruct: bool = True,
+        sliders: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Restore frames ``first`` to ``first + n_out - 1`` of padded ``x`` (B, T, ...).
 
@@ -1305,7 +1407,7 @@ class TRGWIN(nn.Module):
         ghosts = None
         if unmoved is not None:
             ghosts = torch.cat([unmoved[:, t] for t in frames])
-        out = call(self._reconstruct, fused, centre, donors, ghosts)
+        out = call(self._reconstruct, fused, centre, donors, ghosts, sliders)
         return out, h.get(last) if need_state else None
 
     def pad(self, x: Tensor) -> Tensor:
@@ -1325,18 +1427,34 @@ class TRGWIN(nn.Module):
             return out
         return out[..., :h, :w]
 
-    def forward_center(self, x: Tensor) -> Tensor:
+    def _moved(self, x: Tensor) -> Tensor:
+        """``x`` moved right by half a block. The first column repeats."""
+        n = self.pass_shift
+        return torch.cat([x[..., :1]] * n + [x[..., :-n]], dim=-1)
+
+    def _average(self, out: Tensor, moved: Tensor) -> Tensor:
+        """The mean of a picture and of the one made from the ``_moved`` frame, moved
+        back. The last columns have no second picture."""
+        n = self.pass_shift * self.upscale
+        return (out + torch.cat([moved[..., n:], out[..., -n:]], dim=-1)) * 0.5
+
+    def forward_center(self, x: Tensor, sliders: Tensor | None = None) -> Tensor:
         """The restored centre frame of (B, T, 3, H, W), T odd."""
         h, w = x.shape[-2:]
         mid = int(x.shape[1]) // 2
         x = self.pad(x)
         if self.training and self.train_lookahead is not None:
-            out = self._stream_like(x, mid, *self.train_lookahead)
+            out = self._stream_like(x, mid, *self.train_lookahead, sliders)
         else:
-            out, _ = self._run(x, mid, 1)
+            out, _ = self._run(x, mid, 1, sliders=sliders)
+            if self.pass_shift and not self.training:
+                again, _ = self._run(self._moved(x), mid, 1, sliders=sliders)
+                out = self._average(out, again)
         return self._crop(out, h, w)
 
-    def _stream_like(self, x: Tensor, mid: int, least: int, most: int) -> Tensor:
+    def _stream_like(
+        self, x: Tensor, mid: int, least: int, most: int, sliders: Tensor | None = None
+    ) -> Tensor:
         """Restore frame ``mid`` the way a stream would: with a long past, and a
         look-ahead of ``least`` to ``most`` frames, drawn for every sample.
 
@@ -1357,21 +1475,39 @@ class TRGWIN(nn.Module):
                     x[:, :start], start - 1, 1, need_state=True, reconstruct=False
                 )
             x, reset, mid = x[:, start - 1 :], reset[:, start - 1 :], mid - start + 1
-        return self._run(x, mid, 1, h0=state, reset=reset)[0]
+        return self._run(x, mid, 1, h0=state, reset=reset, sliders=sliders)[0]
 
     def forward_stream(
-        self, frames: Tensor, h: Tensor, lookahead: int
+        self,
+        frames: Tensor,
+        h: Tensor,
+        lookahead: int,
+        sliders: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """One call of a stream, without padding (the ONNX export target).
 
         ``frames`` (B, 1 + N + lookahead, 3, H, W): the last frame of the previous
         call, N frames to restore, and the frames after them. ``h`` is the state the
         previous call returned; all zeros starts a stream (the first frame is then
-        ignored). Returns the N restored frames and the new state.
+        ignored). Returns the N restored frames and the new state. With ``passes: 2``,
+        both passes carry a state of their own, one behind the other in the channels.
         """
         n_out = int(frames.shape[1]) - 1 - lookahead
-        out, state = self._run(frames, 1, n_out, h0=h, need_state=True)
-        assert state is not None
+
+        def run(frames: Tensor, h: Tensor) -> tuple[Tensor, Tensor]:
+            out, state = self._run(
+                frames, 1, n_out, h0=h, need_state=True, sliders=sliders
+            )
+            assert state is not None
+            return out, state
+
+        if self.pass_shift:
+            one = self.state_ch + 1
+            out, state = run(frames, h[:, :one])
+            again, state_2 = run(self._moved(frames), h[:, one:])
+            out, state = self._average(out, again), torch.cat([state, state_2], dim=1)
+        else:
+            out, state = run(frames, h)
         return _split_parts(out, n_out).transpose(0, 1), state
 
     def forward_sequence(
@@ -1383,6 +1519,7 @@ class TRGWIN(nn.Module):
         n_out: int | None = None,
         exact_flow: Tensor | None = None,
         use_checkpoint: bool = False,
+        sliders: Tensor | None = None,
     ) -> tuple[Tensor, RecurrentState]:
         """Restore the first ``n_out`` frames of (B, T, 3, H, W); the rest are only
         read ahead. The returned state continues the stream at frame ``n_out``.
@@ -1416,6 +1553,7 @@ class TRGWIN(nn.Module):
             cut=cut_mask,
             exact_flow=exact_flow,
             use_checkpoint=use_checkpoint,
+            sliders=sliders,
         )
         assert new is not None
         out = torch.stack(self._crop(out, h, w).chunk(n_out), dim=1)
@@ -1433,6 +1571,7 @@ class TRGWIN(nn.Module):
         cam_flow: Tensor | None = None,
         n_out: int | None = None,
         layer_flow: Tensor | None = None,
+        sliders: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, RecurrentState]:
         """Restore a window's centre frame or a sequence, depending on ``output``.
 
@@ -1441,7 +1580,12 @@ class TRGWIN(nn.Module):
         ``output: sequence``. ``skip_mask`` (held frames) is accepted and not needed:
         a held frame is restored like any other, and the trainer leaves it out of
         the loss.
+
+        ``sliders`` (B, 3) or (1, 3): the values of ``SLIDERS``, for a network with
+        ``sliders: true``.
         """
+        if sliders is not None and self.sliders is None:
+            raise ValueError("this TRGWIN has no sliders (network_g: sliders: true)")
         if x.ndim == 4:
             # int(): the frame count is part of the graph, never a dynamic dimension
             frames = int(x.shape[1]) // self.num_in_ch
@@ -1449,7 +1593,7 @@ class TRGWIN(nn.Module):
             x = x.view(b, frames, self.num_in_ch, h, w)
         self.flow_aux_loss = self.flow_sup_loss = None
         if self.output == "center":
-            return self.forward_center(x)
+            return self.forward_center(x, sliders)
         out, new = self.forward_sequence(
             x,
             state,
@@ -1458,6 +1602,7 @@ class TRGWIN(nn.Module):
             n_out,
             _exact_flow(cam_flow, layer_flow, x),
             use_checkpoint,
+            sliders,
         )
         return (out, new) if return_state else out
 

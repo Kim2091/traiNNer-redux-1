@@ -55,10 +55,12 @@ from traiNNer.utils.color_util import pixelformat2rgb_pt, rgb2pixelformat_pt
 from traiNNer.utils.cuda_graph import AutoTrial, CudaGraphStep, supports_cuda_graph
 from traiNNer.utils.eco import compute_alpha, eco_synthesize
 from traiNNer.utils.grad_sync import GradSync
+from traiNNer.utils.grid_loss import draw_shift, grid_loss, roll
 from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import loss_type_to_label
 from traiNNer.utils.redux_options import ReduxOptions
+from traiNNer.utils.sliders import draw_sliders, slider_target
 from traiNNer.utils.types import DataFeed
 
 # The discriminator counts as at chance while l_d_real is within D_CHANCE_TOL of
@@ -636,6 +638,7 @@ class SRModel(BaseModel):
                 )
 
         self.setup_aux_crop()
+        self.setup_sliders()
 
         # setup batch augmentations
         self.setup_batchaug()
@@ -704,6 +707,60 @@ class SRModel(BaseModel):
                         "DistributedDataParallel's overlap with it. Turn off "
                         "use_cuda_graph to train with DistributedDataParallel."
                     )
+
+    def setup_sliders(self) -> None:
+        """Check the options for a generator with sliders and for the grid loss."""
+        train_opt = self.opt.train
+        assert train_opt is not None
+        bare = self.get_bare_model(self.net_g)
+        logger = get_root_logger()
+        self.train_sliders = getattr(bare, "sliders", None) is not None
+        self._detail_labels: set[str] = set()
+        if self.train_sliders:
+            if train_opt.use_moa or self._eco_enabled:
+                raise ValueError(
+                    "network_g with sliders: true can't train with use_moa or eco, "
+                    "which mix the HR images that the sliders change."
+                )
+            self._detail_labels = {
+                loss_type_to_label(name) for name in train_opt.sliders.detail_losses
+            } & set(self.losses)
+            logger.info(
+                "Sliders: noise removal and sharpness are trained with changed HR "
+                "images, detail %s.",
+                "scales " + ", ".join(sorted(self._detail_labels))
+                if self._detail_labels
+                else "does nothing yet (none of its detail_losses is on)",
+            )
+        self.grid_loss_weight = train_opt.grid_loss_weight
+        self.grid_block = int(getattr(bare, "unshuffle", 1))
+        if self.grid_loss_weight > 0 and self.grid_block < 2:
+            logger.warning(
+                "grid_loss_weight has no effect: network_g doesn't work in blocks of "
+                "pixels at this scale."
+            )
+            self.grid_loss_weight = 0
+
+    def _slider_inputs(self, lq: Tensor, gt: Tensor) -> dict[str, Tensor]:
+        """Random slider values for this batch, and its HR changed to match them."""
+        assert self.opt.train is not None
+        opt = self.opt.train.sliders
+        values = draw_sliders(
+            gt.shape[0], opt.change_prob, opt.max_sharpness, gt.device
+        )
+        frames = gt if gt.ndim == 5 else gt.unsqueeze(1)
+        first = (lq.shape[1] - frames.shape[1] + 1) // 2
+        same = lq[:, first : first + frames.shape[1]]
+        with torch.no_grad():
+            target = slider_target(
+                same.flatten(0, 1),
+                frames.flatten(0, 1),
+                values.repeat_interleave(frames.shape[1], 0),
+            )
+        target = target.view_as(gt)
+        if target.ndim == 4:
+            target = target.contiguous(memory_format=self.memory_format)
+        return {"gt": target, "sliders": values}
 
     def setup_aux_crop(self) -> None:
         """Log what aux_crop_size crops, turn it off where it would do nothing, and
@@ -1070,6 +1127,8 @@ class SRModel(BaseModel):
         inputs = {"lq": self.lq, "gt": self.gt}
         if self._real_hr is not None:
             inputs["real_hr"] = self._real_hr
+        if self.train_sliders:
+            inputs.update(self._slider_inputs(self.lq, self.gt))
 
         # lazy regularization: the gradient penalties run on every
         # d_reg_interval-th update (on each of its microbatches)
@@ -1166,6 +1225,10 @@ class SRModel(BaseModel):
         lq_rgb = inputs["lq"]
         gt = inputs["gt"]
         real_hr = inputs.get("real_hr")
+        # what the generator gets besides the frames, and the detail slider's value
+        sliders = inputs.get("sliders")
+        extra = {} if sliders is None else {"sliders": sliders}
+        detail = None if sliders is None else sliders[0, 2]
         # replaying a CUDA graph needs the gradient tensors to stay allocated, and
         # GradSync keeps them as views into its flat buffers
         set_to_none = not self._graph_step_active and self.grad_sync is None
@@ -1235,7 +1298,7 @@ class SRModel(BaseModel):
                 # generator runs on its window alone, not on all k_frames windows.
                 if is_temporal_seq and not self.has_temporal_loss:
                     output = pixelformat2rgb_pt(
-                        self.net_g(lq_center_window),
+                        self.net_g(lq_center_window, **extra),
                         gt_spatial,
                         self.opt.output_pixel_format,
                     )
@@ -1247,15 +1310,20 @@ class SRModel(BaseModel):
                         b_size * k_frames, clip_size, *lq.shape[2:]
                     )
                     gt_flat = gt.reshape(b_size * k_frames, *gt.shape[2:])
+                    extra_flat = {
+                        k: v.repeat_interleave(k_frames, 0) for k, v in extra.items()
+                    }
                     output_flat = pixelformat2rgb_pt(
-                        self.net_g(lq_flat), gt_flat, self.opt.output_pixel_format
+                        self.net_g(lq_flat, **extra_flat),
+                        gt_flat,
+                        self.opt.output_pixel_format,
                     )
                     output_seq = output_flat.reshape(
                         b_size, k_frames, *output_flat.shape[1:]
                     )
                     output = output_seq[:, mid_frame]
                 else:
-                    output = self.net_g(lq)  # output: output_pixel_format
+                    output = self.net_g(lq, **extra)  # output: output_pixel_format
                     output = pixelformat2rgb_pt(
                         output, gt_spatial, self.opt.output_pixel_format
                     )  # output: rgb
@@ -1355,7 +1423,7 @@ class SRModel(BaseModel):
                             )
                             with torch.inference_mode():
                                 output_ema = pixelformat2rgb_pt(
-                                    self.net_g_ema(lq_center_window),
+                                    self.net_g_ema(lq_center_window, **extra),
                                     gt_spatial,
                                     self.opt.output_pixel_format,
                                 )
@@ -1368,17 +1436,21 @@ class SRModel(BaseModel):
                         else:
                             l_g_loss = loss(output, target)
 
+                    loss_weight: float | Tensor = abs(loss.loss_weight)
+                    if detail is not None and label in self._detail_labels:
+                        loss_weight = loss_weight * detail
+
                     if isinstance(l_g_loss, dict):
                         for sublabel, loss_val in l_g_loss.items():
                             # comparing a tensor here would sync with the GPU
                             if isinstance(loss_val, Tensor) or loss_val > 0:
-                                weighted_loss_val = loss_val * abs(loss.loss_weight)
+                                weighted_loss_val = loss_val * loss_weight
                                 l_g_total += weighted_loss_val
                                 if l_g_rest is not None:
                                     l_g_rest += weighted_loss_val
                                 loss_dict[f"{label}_{sublabel}"] = weighted_loss_val
                     else:
-                        weighted_l_g_loss = l_g_loss * abs(loss.loss_weight)
+                        weighted_l_g_loss = l_g_loss * loss_weight
                         l_g_total += weighted_l_g_loss
                         if l_g_rest is not None:
                             if label == "l_g_gan":
@@ -1401,6 +1473,27 @@ class SRModel(BaseModel):
                         for aux_label, aux_loss in aux_losses.items():
                             l_g_total += aux_loss
                             loss_dict[aux_label] = aux_loss
+
+                if self.grid_loss_weight > 0:
+                    # Behind get_aux_losses: this forward replaces what the arch stored.
+                    down, right = draw_shift(self.grid_block, lq.device)
+                    scale = self.opt.scale
+                    with torch.no_grad():
+                        moved = pixelformat2rgb_pt(
+                            self.get_bare_model(self.net_g)(
+                                roll(lq_center_window, down, right), **extra
+                            ),
+                            gt_spatial,
+                            self.opt.output_pixel_format,
+                        )
+                        moved = roll(moved, -down * scale, -right * scale)
+                    l_g_grid = self.grid_loss_weight * grid_loss(
+                        output, moved, 6 * scale
+                    )
+                    l_g_total += l_g_grid
+                    if l_g_rest is not None:
+                        l_g_rest += l_g_grid
+                    loss_dict["l_g_grid"] = l_g_grid
 
                 # A non-finite loss makes the grads non-finite, and the GradScaler then
                 # skips the optimizer step on the GPU. check_nonfinite_losses()

@@ -280,6 +280,31 @@ class EcoOptions(StrictStruct):
     ] = "full"
 
 
+class SliderOptions(StrictStruct):
+    change_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Chance that a training clip gets a random value for a slider instead of the normal value 1. Drawn for each slider on its own.",
+        ),
+    ] = 0.5
+    max_sharpness: Annotated[
+        float,
+        Meta(
+            ge=1,
+            le=3,
+            description="The highest sharpness to train. 0 is a soft picture, 1 is the HR as it is, and values above 1 are sharpened HRs.",
+        ),
+    ] = 1.5
+    detail_losses: Annotated[
+        list[str],
+        Meta(
+            description="The losses that the detail slider scales, by their type. At detail 0 they are off, at 1 they have their full weight. Without any of them in `losses`, the detail slider learns to do nothing."
+        ),
+    ] = field(default_factory=lambda: ["ganloss"])
+
+
 class TrainOptions(StrictStruct):
     total_iter: Annotated[
         int, Meta(description="The total number of iterations to train.")
@@ -420,6 +445,21 @@ class TrainOptions(StrictStruct):
     ] = 100
 
     eco: EcoOptions = field(default_factory=EcoOptions)
+
+    sliders: Annotated[
+        SliderOptions,
+        Meta(
+            description="How to train a generator with `sliders: true` (TRGWIN): each training clip gets random slider values, and its HR is changed to match them. Has no effect on other generators. Can't be combined with use_moa or eco."
+        ),
+    ] = field(default_factory=SliderOptions)
+
+    grid_loss_weight: Annotated[
+        float,
+        Meta(
+            ge=0,
+            description="Weight of a loss against the faint grid that a generator working in blocks of pixels draws by itself (TRGWIN at 1x and 2x). The clip is restored a second time, moved by a part of a block, and both results should agree. The second pass has no gradients, but still makes each iteration noticeably slower. Start with 1 when the grid shows, usually in a GAN stage. 0 turns it off.",
+        ),
+    ] = 0
 
 
 class ValOptions(StrictStruct):

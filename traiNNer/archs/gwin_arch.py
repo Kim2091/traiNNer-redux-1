@@ -271,8 +271,10 @@ class FullSizePath(nn.Module):
         x: Tensor,
         kept: Sequence[Tensor],
         at_lr_size: Callable[[Tensor], Tensor] | None = None,
+        before_picture: Callable[[Tensor], Tensor] | None = None,
     ) -> Tensor:
-        """``at_lr_size`` changes the features where they have LR size."""
+        """``at_lr_size`` changes the features where they have LR size,
+        ``before_picture`` in front of the last layers."""
         if at_lr_size and not self.n_down:
             x = at_lr_size(x)
         for i, up in enumerate(self.up):
@@ -281,6 +283,8 @@ class FullSizePath(nn.Module):
                 x = x + kept[i]
             if at_lr_size and i == self.n_down - 1:
                 x = at_lr_size(x)
+        if before_picture is not None:
+            x = before_picture(x)
         return self.to_picture(x)
 
 

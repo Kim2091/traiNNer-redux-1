@@ -561,6 +561,16 @@
 
   Type: int
 
+### sliders
+
+  How to train a generator with `sliders: true` (TRGWIN): each training clip gets random slider values, and its HR is changed to match them. Has no effect on other generators. Can't be combined with use_moa or eco.
+
+  Type: SliderOptions
+### grid_loss_weight
+
+  Weight of a loss against the faint grid that a generator working in blocks of pixels draws by itself (TRGWIN at 1x and 2x). The clip is restored a second time, moved by a part of a block, and both results should agree. The second pass has no gradients, but still makes each iteration noticeably slower. Start with 1 when the grid shows, usually in a GAN stage. 0 turns it off.
+
+  Type: float
 ## Validation options (`val`)
 
 ### val_enabled

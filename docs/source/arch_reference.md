@@ -2434,6 +2434,9 @@ drop_path_rate: 0.0
 mid_dim: 64
 hr_refine_blocks: 1
 deghost: false
+sliders: false
+slider_values: [1.0, 1.0, 1.0]
+passes: 1
 train_lookahead: ~
 grad_frames: 4
 train_flow: true

@@ -21,6 +21,7 @@ traiNNer-redux is a deep learning training framework for image super resolution 
    /troubleshooting
    /architectures
    /trgwin
+   /trgwin_sliders
 
 .. toctree::
    :maxdepth: 2

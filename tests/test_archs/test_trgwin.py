@@ -779,3 +779,114 @@ def test_fast_warp_keeps_its_coordinates_exact(tmp_path: Path, dtype: str) -> No
             assert seen >= 4
             # it samples in fp32, not only from fp32 coordinates
             assert types.get(node.input[0]) != onnx.TensorProto.BFLOAT16
+
+
+# --- sliders and the second pass ---------------------------------------------------
+
+
+def make_sliders(**kwargs: Any) -> TRGWIN:
+    """A small network whose sliders do something, as after training."""
+    net = make(scale=2, sliders=True, **kwargs)
+    assert net.sliders is not None
+    torch.nn.init.normal_(net.sliders.to_scales.weight, std=0.05)
+    return net
+
+
+@torch.no_grad()
+def test_sliders_start_as_the_network_without_them() -> None:
+    plain, net = make(scale=2), make(scale=2, sliders=True)
+    missing = net.load_state_dict(plain.state_dict(), strict=False).missing_keys
+    assert missing and all(k.startswith("sliders.") for k in missing)
+    x = clip(5, 48, 64)
+    for values in ([1.0, 1.0, 1.0], [0.0, 1.5, 0.2]):
+        torch.testing.assert_close(net(x, sliders=torch.tensor([values])), plain(x))
+
+
+@torch.no_grad()
+def test_every_clip_has_its_own_slider_values() -> None:
+    net = make_sliders(output="sequence", lookahead=1)
+    x = torch.cat([clip(4, 48, 64), clip(4, 48, 64).flip(-1)])
+    values = torch.tensor([[1.0, 1.0, 1.0], [0.2, 1.4, 0.0]])
+    both = net(x, sliders=values)
+    for i in range(2):
+        alone = net(x[i : i + 1], sliders=values[i : i + 1])
+        torch.testing.assert_close(both[i : i + 1], alone, atol=1e-5, rtol=0)
+    # the normal values are used when none are given
+    torch.testing.assert_close(net(x[:1]), both[:1], atol=1e-5, rtol=0)
+    assert (net(x[1:]) - both[1:]).abs().max() > 1e-3
+
+
+@torch.no_grad()
+def test_sliders_leave_the_carried_state_alone() -> None:
+    net = make_sliders()
+    x, state = clip(4, 48, 64), torch.zeros(1, net.stream_state_ch, 48, 64)
+    results = [
+        net.forward_stream(x, state, 1, torch.tensor([v]))
+        for v in ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    ]
+    assert (results[0][0] - results[1][0]).abs().max() > 1e-3
+    torch.testing.assert_close(results[0][1], results[1][1])
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("scale", [1, 2])
+def test_second_pass_is_the_mean_with_a_moved_picture(scale: int) -> None:
+    one, two = make(scale=scale), make(scale=scale, passes=2)
+    two.load_state_dict(one.state_dict())
+    x = clip(5, 64, 96)
+    n = 2 // scale
+    moved = torch.cat([x[..., :1]] * n + [x[..., :-n]], dim=-1)
+    first, second = one(x), one(moved)
+    want = (first[..., : -n * scale] + second[..., n * scale :]) / 2
+    got = two(x)
+    torch.testing.assert_close(got[..., : -n * scale], want)
+    torch.testing.assert_close(got[..., -n * scale :], first[..., -n * scale :])
+    two.train()  # training needs the plain picture
+    assert two.pass_shift and two(x).shape == first.shape
+
+
+def test_second_pass_above_2x_changes_nothing() -> None:
+    net = make(scale=4, passes=2)
+    assert net.pass_shift == 0 and net.stream_state_ch == net.state_ch + 1
+
+
+def test_slider_options_that_do_not_fit() -> None:
+    with pytest.raises(ValueError, match="slider_values"):
+        make(sliders=True, slider_values=[1.0])
+    with pytest.raises(ValueError, match="passes"):
+        make(passes=3)
+    with pytest.raises(ValueError, match="output"):
+        make(passes=2, output="sequence")
+    with pytest.raises(ValueError, match="no sliders"):
+        make()(clip(5, 32, 32), sliders=torch.ones(1, 3))
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_stream_onnx_with_sliders_and_two_passes(tmp_path: Path, fixed: bool) -> None:
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    export = load_script("onnx/export_trgwin_stream.py")
+    values = [0.3, 1.4, 0.5]
+    net = make_sliders(passes=2, slider_values=values if fixed else [1.0, 1.0, 1.0])
+    file = tmp_path / "stream.onnx"
+    export.export_stream(
+        net, file, frames=2, lookahead=1, fast_warp=False, fix_sliders=fixed
+    )
+    assert {n.op_type for n in onnx.load(str(file)).graph.node} <= DIRECTML_OPS | {
+        "Gemm"
+    }
+    session = ort.InferenceSession(str(file), providers=["CPUExecutionProvider"])
+    x = clip(5, 48, 80)
+    got = np.zeros((1, net.stream_state_ch, 48, 80), np.float32)
+    want = torch.zeros(got.shape)
+    sliders = torch.tensor([values])
+    for frames in (torch.cat([x[:, :1], x[:, :3]], dim=1), x[:, 1:5]):
+        inputs = {"frames": frames.flatten(1, 2).numpy(), "state": got}
+        if not fixed:
+            inputs["sliders"] = sliders.numpy()
+        out, got = session.run(None, inputs)
+        with torch.no_grad():
+            expected, want = net.forward_stream(frames, want, 1, sliders)
+        assert out.shape == (1, 6, 96, 160)
+        np.testing.assert_allclose(out, expected.flatten(1, 2).numpy(), atol=5e-4)
+        np.testing.assert_allclose(got, want.numpy(), atol=2e-3)
