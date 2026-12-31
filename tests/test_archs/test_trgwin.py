@@ -11,6 +11,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 from traiNNer.archs import trgwin_arch
 from traiNNer.archs.arch_info import REQUIRE_32_HW
+from traiNNer.archs.gwin_arch import smooth_blocks
 from traiNNer.archs.trgwin_arch import (
     MEMORY_KEEP,
     N_CUES,
@@ -850,6 +851,28 @@ def test_second_pass_above_2x_changes_nothing() -> None:
     assert net.pass_shift == 0 and net.stream_state_ch == net.state_ch + 1
 
 
+@pytest.mark.parametrize("block", [2, 4])
+def test_smooth_blocks_removes_what_repeats_and_keeps_the_rest(block: int) -> None:
+    pattern = torch.rand(1, 3, block, block).repeat(1, 1, 8, 8)
+    out = smooth_blocks(pattern, block)[..., block:-block, block:-block]
+    mean = pattern.mean((-2, -1), keepdim=True).expand_as(out)
+    torch.testing.assert_close(out, mean)
+    ramp = torch.arange(32.0).expand(1, 1, 32, 32)
+    inside = slice(block, -block)
+    torch.testing.assert_close(
+        smooth_blocks(ramp, block)[..., inside], ramp[..., inside]
+    )
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_smooth_joins_load_older_weights(scale: int) -> None:
+    old, new = make(scale=scale), make(scale=scale, smooth_joins=True)
+    new.load_state_dict(old.state_dict())
+    x = clip(5, 64, 96)
+    assert torch.equal(old(x), new(x)) == (scale == 4)
+
+
 def test_slider_options_that_do_not_fit() -> None:
     with pytest.raises(ValueError, match="slider_values"):
         make(sliders=True, slider_values=[1.0])
@@ -867,7 +890,8 @@ def test_stream_onnx_with_sliders_and_two_passes(tmp_path: Path, fixed: bool) ->
     ort = pytest.importorskip("onnxruntime")
     export = load_script("onnx/export_trgwin_stream.py")
     values = [0.3, 1.4, 0.5]
-    net = make_sliders(passes=2, slider_values=values if fixed else [1.0, 1.0, 1.0])
+    start = values if fixed else [1.0, 1.0, 1.0]
+    net = make_sliders(passes=2, slider_values=start, smooth_joins=fixed)
     file = tmp_path / "stream.onnx"
     export.export_stream(
         net, file, frames=2, lookahead=1, fast_warp=False, fix_sliders=fixed

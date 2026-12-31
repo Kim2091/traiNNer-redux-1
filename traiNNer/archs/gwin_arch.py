@@ -162,6 +162,19 @@ class ResBlock(nn.Module):
         return x + self.body(x)
 
 
+def smooth_blocks(x: Tensor, block: int) -> Tensor:
+    """Blends the borders of ``block`` x ``block`` pixel blocks: every pixel becomes a
+    weighted mean of its surroundings (1-2-1 for blocks of 2). The weights cancel exactly
+    what repeats from block to block, and nothing is learned."""
+    ch = int(x.shape[1])
+    line = [(block - abs(i)) / block**2 for i in range(1 - block, block)]
+    # a constant, so that ONNX export knows its size
+    kernel = [[[[a * b for a in line] for b in line]]] * ch
+    weight = torch.tensor(kernel, dtype=x.dtype, device=x.device)
+    x = F.pad(x, (block - 1,) * 4, mode="replicate")
+    return F.conv2d(x, weight, groups=ch)
+
+
 # --- start values ---------------------------------------------------------------
 
 
@@ -218,11 +231,16 @@ class FullSizePath(nn.Module):
         ups: Sequence[int],
         n_down: int,
         blocks: int,
+        smooth_joins: bool = False,
     ) -> None:
         """``ups``: the steps from the trunk's size to HR, with the ``widths`` behind
-        them. ``n_down``: how many of them lead to LR size."""
+        them. ``n_down``: how many of them lead to LR size. ``smooth_joins``: blend the
+        borders of the trunk's blocks after each of those (``smooth_blocks``). What was
+        kept from the way in is added afterwards and stays sharp."""
         super().__init__()
         self.n_down = n_down
+        self.steps = tuple(ups)
+        self.smooth_joins = smooth_joins
         self.lr_ch = widths[n_down - 1] if n_down else dim  # the way out's, at LR size
         inward = [*reversed(widths[:n_down]), dim]  # from LR size to the trunk's
         self.down = nn.ModuleList()
@@ -280,6 +298,8 @@ class FullSizePath(nn.Module):
         for i, up in enumerate(self.up):
             x = up(x)
             if i < self.n_down:
+                if self.smooth_joins:
+                    x = smooth_blocks(x, self.steps[i])
                 x = x + kept[i]
             if at_lr_size and i == self.n_down - 1:
                 x = at_lr_size(x)

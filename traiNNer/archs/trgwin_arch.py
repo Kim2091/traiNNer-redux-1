@@ -52,6 +52,7 @@ from traiNNer.archs.gwin_arch import (
     GWINGroup,
     init_blocks,
     init_convs,
+    smooth_blocks,
     up_steps,
 )
 from traiNNer.utils.registry import ARCH_REGISTRY
@@ -717,8 +718,20 @@ class NeighbourPath(FullSizePath):
     are added up, so their order and number are free. Starts without them.
     """
 
-    def __init__(self, frame_ch: int, state_ch: int, deghost: bool, *args: Any) -> None:
-        super().__init__(frame_ch, *args)
+    def __init__(
+        self,
+        frame_ch: int,
+        state_ch: int,
+        deghost: bool,
+        *args: Any,
+        smooth_joins: bool = False,
+        token_ch: int = 0,
+    ) -> None:
+        """``token_ch``: how many of the state's channels come from the trunk's blocks.
+        ``smooth_joins`` blends those too."""
+        super().__init__(frame_ch, *args, smooth_joins=smooth_joins)
+        self.token_ch = token_ch
+        self.block = 2**self.n_down
         seen = 2 * frame_ch + self.lr_ch + state_ch + N_CUES
         self.near = nn.Conv2d(seen, self.lr_ch, 3, 1, 1)
         # the frame, and how the unmoved neighbours differ from it
@@ -753,7 +766,11 @@ class NeighbourPath(FullSizePath):
                 ghost = self.unmoved(torch.cat([frame, x, unmoved], dim=1))
                 out = out + F.leaky_relu(ghost, 0.2)
             for donor, moved in donors:
-                brought = [frame, x, donor.pixels, moved - frame, donor.pixel_cues]
+                pixels = donor.pixels
+                if self.smooth_joins and self.block > 1:
+                    tokens = smooth_blocks(pixels[:, : self.token_ch], self.block)
+                    pixels = torch.cat([tokens, pixels[:, self.token_ch :]], dim=1)
+                brought = [frame, x, pixels, moved - frame, donor.pixel_cues]
                 near = F.leaky_relu(self.near(torch.cat(brought, dim=1)), 0.2)
                 out = out + near * donor.valid
             return out
@@ -853,6 +870,12 @@ class TRGWIN(nn.Module):
     trunk, and averages both. That removes most of the faint grid which the trunk's
     blocks draw at 1x and 2x, at twice the cost. Only for inference: training always
     runs one pass (``train.grid_loss_weight`` weakens the grid itself).
+
+    ``smooth_joins`` goes for the cause of that grid: at 1x and 2x the trunk's blocks are
+    unpacked to pixels without looking at the blocks beside them. With it, their borders
+    are blended, in the features and in the neighbours' states. It has no weights of its
+    own, so older weights load, but they need more training with it: until then the
+    picture is softer. Changes nothing at 3x and more.
     """
 
     def __init__(
@@ -881,6 +904,7 @@ class TRGWIN(nn.Module):
         sliders: bool = False,
         slider_values: Sequence[float] = (1.0, 1.0, 1.0),
         passes: int = 1,
+        smooth_joins: bool = False,
         train_lookahead: Sequence[int] | None = None,
         grad_frames: int = 4,
         train_flow: bool = True,
@@ -973,6 +997,8 @@ class TRGWIN(nn.Module):
             steps,
             int(math.log2(u)),
             hr_refine_blocks,
+            smooth_joins=smooth_joins,
+            token_ch=state_ch,
         )
         self.deghost = deghost
         if deghost:

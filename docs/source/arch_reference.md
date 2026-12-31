@@ -2437,6 +2437,7 @@ deghost: false
 sliders: false
 slider_values: [1.0, 1.0, 1.0]
 passes: 1
+smooth_joins: false
 train_lookahead: ~
 grad_frames: 4
 train_flow: true
